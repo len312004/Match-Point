@@ -35,7 +35,7 @@ import {
   bookingHasFinished,
   DEFAULT_LOYALTY_PROGRAM_SETTINGS,
   formatLoyaltyAmount,
-  LOYALTY_MEMBER_RATE,
+  LOYALTY_HOURLY_DISCOUNT,
   LOYALTY_MEMBERSHIP_FEE,
   LOYALTY_MEMBERSHIP_MONTHS,
   LOYALTY_REGULAR_RATE,
@@ -54,7 +54,7 @@ import {
   SPECIAL_DATES_UPDATED_EVENT,
   type SpecialDateOverride,
 } from './specialDates';
-import { DEFAULT_GCASH_QR_IMAGE, withDefaultGcashQr } from './paymentMethods';
+import { DEFAULT_GCASH_QR_IMAGE, withDefaultGcashQr, type PaymentMethod } from './paymentMethods';
 import { supabase } from './supabaseClient';
 import {
   loadAdminBookings,
@@ -76,6 +76,12 @@ import {
   updateAdminOpenPlaySessionStatus,
   updateAdminLoyaltyMembership,
   updateAdminBooking,
+  rejectBookingWithRefund,
+  requestCustomerProductRefund,
+  confirmCustomerManualPayment,
+  rejectCustomerManualPaymentProof,
+  reviewCustomerBookingRequest,
+  reviewCustomerProductRequest,
 } from './supabaseData';
 
 type View = 'home' | 'bookings' | 'open-plays' | 'courts' | 'loyalty' | 'settings';
@@ -118,6 +124,13 @@ type Booking = {
   status: Status;
   rejected?: boolean;
   paymentMethod?: string;
+  paymentStatus?: string;
+  paymentAttemptId?: string;
+  approvalStatus?: string;
+  paymentExpiresAt?: string;
+  paymentProofRejectedReason?: string;
+  refundStatus?: string;
+  refundError?: string;
   proofImage?: string;
   paymentReference?: string;
   bookingDate?: string;
@@ -354,11 +367,24 @@ function App() {
 
   const handleConfirmBooking = async (booking: Booking) => {
     if (!supabase) return;
+    if (booking.refundStatus === 'submitting' || booking.refundStatus === 'processing' || booking.refundStatus === 'review_required') {
+      setBookingDataError('This booking cannot be confirmed while its refund is being processed or reviewed.');
+      return;
+    }
     try {
-      await updateAdminBooking(supabase, booking.reference, { status: 'Confirmed' });
-      setBookingRows((current) => current.map((row) =>
-        row.reference === booking.reference ? { ...row, status: 'Confirmed' } : row,
-      ));
+      if (booking.paymentAttemptId) {
+        if (booking.paymentStatus === 'PaymentSubmitted') {
+          await confirmCustomerManualPayment(supabase, 'booking', booking.paymentAttemptId);
+        } else {
+          await reviewCustomerBookingRequest(supabase, booking.paymentAttemptId, true);
+        }
+        setBookingRows((await loadAdminBookings(supabase)).filter(isBookingRecord));
+      } else {
+        await updateAdminBooking(supabase, booking.reference, { status: 'Confirmed' });
+        setBookingRows((current) => current.map((row) =>
+          row.reference === booking.reference ? { ...row, status: 'Confirmed' } : row,
+        ));
+      }
       setConfirmBooking(null);
       setMenuOpen(null);
     } catch (error) {
@@ -370,15 +396,55 @@ function App() {
   const handleRejectBooking = async (booking: Booking) => {
     if (!supabase) return;
     try {
-      await updateAdminBooking(supabase, booking.reference, { status: 'Cancelled', rejected: true });
+      if (booking.paymentAttemptId) {
+        if (booking.paymentStatus === 'PaymentSubmitted') {
+          await rejectCustomerManualPaymentProof(supabase, 'booking', booking.paymentAttemptId);
+        } else {
+          await reviewCustomerBookingRequest(supabase, booking.paymentAttemptId, false);
+        }
+        setBookingRows((await loadAdminBookings(supabase)).filter(isBookingRecord));
+        if (booking.paymentProofRejectedReason) {
+          setBookingDataError('The request was rejected. Because payment proof was previously submitted, verify whether a direct transfer arrived and arrange any refund manually.');
+        }
+        setRejectBooking(null);
+        setMenuOpen(null);
+        return;
+      }
+      if (booking.paymentStatus === 'Paid' && !/paymongo/i.test(booking.paymentMethod || '')) {
+        await updateAdminBooking(supabase, booking.reference, {
+          status: 'Cancelled',
+          refundStatus: 'manual_required',
+        });
+        setBookingRows((await loadAdminBookings(supabase)).filter(isBookingRecord));
+        setBookingDataError('The booking was cancelled. This direct payment cannot be refunded by Courtflow; arrange the refund manually through the venue account.');
+        setRejectBooking(null);
+        setMenuOpen(null);
+        return;
+      }
+      const result = await rejectBookingWithRefund(supabase, booking.reference);
       setBookingRows((current) => current.map((row) =>
-        row.reference === booking.reference ? { ...row, status: 'Cancelled', rejected: true } : row,
+        row.reference === booking.reference
+          ? {
+            ...row,
+            status: result.bookingStatus,
+            rejected: result.bookingStatus === 'Cancelled',
+            refundStatus: result.refundStatus,
+          }
+          : row,
       ));
       setRejectBooking(null);
       setMenuOpen(null);
+      if (result.message && ['manual_required', 'review_required', 'failed'].includes(result.refundStatus)) {
+        setBookingDataError(result.message);
+      }
     } catch (error) {
-      console.error('Unable to cancel the booking.', error);
-      setBookingDataError(error instanceof Error ? error.message : 'The booking could not be cancelled.');
+      console.error('Unable to reject the booking or process its refund.', error);
+      setBookingDataError(error instanceof Error ? error.message : 'The booking refund could not be processed.');
+      try {
+        setBookingRows((await loadAdminBookings(supabase)).filter(isBookingRecord));
+      } catch (refreshError) {
+        console.error('Unable to refresh booking refund status.', refreshError);
+      }
     }
   };
 
@@ -670,30 +736,59 @@ function BookingRow({ booking, menuOpen, setMenuOpen, onConfirm, onReject, onRem
   const courtAmount = getBookingCourtAmount(booking);
   const fee = getConvenienceFee(booking.time, booking);
   const total = courtAmount + (fee.payer === 'player' ? fee.amount : 0);
-  return <tr><td data-label="Reference"><strong className="reference">{booking.reference}</strong><small>{formatBookingCreatedAt(booking.createdAt)}</small><small>{fee.payer === 'player' ? '+' : 'Venue covers'} ₱{fee.amount} convenience fee{fee.plan === 'per3Hours' ? ` (${fee.blocks} × 3h)` : ''}</small><div className="row-total"><small>TOTAL</small><b>{formatCurrency(total)}</b></div></td><td data-label="Customer"><div className="customer"><span>{booking.initials}</span><div><strong>{booking.customer}</strong><span className={`customer-type ${booking.customerType.toLowerCase()}`}>{booking.customerType}</span><small>{booking.email}</small>{booking.phone && <small>{booking.phone}</small>}{booking.notes && <small>Note: {booking.notes}</small>}<button className="proof-button" onClick={() => onProof(booking)}><ShieldCheck size={12} /> View proof</button></div></div></td><td data-label="Court">{booking.court}</td><td data-label="Date"><CalendarDays size={14} /> {booking.date}</td><td data-label="Time"><Clock3 size={14} /> {booking.time}<small>{booking.duration}</small></td><td data-label="Amount"><strong>{formatCurrency(courtAmount)}</strong></td><td data-label="Status"><span className={`status ${booking.status.toLowerCase()}`}><i /> {booking.status.toUpperCase()}</span></td><td className="row-menu"><button aria-label={`Actions for booking ${booking.reference}`} onClick={() => setMenuOpen(menuOpen === booking.reference ? null : booking.reference)}><MoreHorizontal size={17} /></button>{menuOpen === booking.reference && <div className="context-menu"><button onClick={() => onRemarks(booking)}><ClipboardList size={15} /> Add remarks</button><button onClick={() => onReceipt(booking)}><WalletCards size={15} /> Show receipt</button><button onClick={() => onReschedule(booking)}><CalendarDays size={15} /> Reschedule</button>{booking.status === 'Pending' && <button className="confirm" onClick={() => onConfirm(booking)}><Check size={15} /> Confirm booking</button>}<button className="reject" onClick={() => onReject(booking)}><X size={15} /> Reject booking</button></div>}</td></tr>;
+  const canApproveRequest = booking.paymentAttemptId
+    && (booking.paymentStatus === 'AwaitingApproval' || booking.paymentStatus === 'PaymentExpired');
+  const paymentSubmitted = booking.paymentStatus === 'PaymentSubmitted';
+  const canRejectRequest = !booking.paymentAttemptId || booking.paymentStatus !== 'PaymentPending';
+  return <tr><td data-label="Reference"><strong className="reference">{booking.reference}</strong><small>{formatBookingCreatedAt(booking.createdAt)}</small><small>{booking.paymentAttemptId ? `Payment: ${booking.paymentStatus || 'Awaiting approval'}` : `${fee.payer === 'player' ? '+' : 'Venue covers'} ₱${fee.amount} convenience fee${fee.plan === 'per3Hours' ? ` (${fee.blocks} × 3h)` : ''}`}</small><div className="row-total"><small>TOTAL</small><b>{formatCurrency(total)}</b></div></td><td data-label="Customer"><div className="customer"><span>{booking.initials}</span><div><strong>{booking.customer}</strong><span className={`customer-type ${booking.customerType.toLowerCase()}`}>{booking.customerType}</span><small>{booking.email}</small>{booking.phone && <small>{booking.phone}</small>}{booking.notes && <small>Note: {booking.notes}</small>}{(booking.proofImage || !booking.paymentAttemptId) && <button className="proof-button" onClick={() => onProof(booking)}><ShieldCheck size={12} /> {booking.proofImage ? 'View payment proof' : 'View payment'}</button>}</div></div></td><td data-label="Court">{booking.court}</td><td data-label="Date"><CalendarDays size={14} /> {booking.date}</td><td data-label="Time">{booking.time}<small>{booking.duration}</small></td><td data-label="Amount"><strong>{formatCurrency(courtAmount)}</strong></td><td data-label="Status"><span className={`status ${booking.status.toLowerCase()}`}><i /> {booking.status.toUpperCase()}</span>{booking.refundStatus && booking.refundStatus !== 'none' && <small className="refund-state">Refund {booking.refundStatus.replace(/_/g, ' ')}</small>}</td><td className="row-menu"><button aria-label={`Actions for booking ${booking.reference}`} onClick={() => setMenuOpen(menuOpen === booking.reference ? null : booking.reference)}><MoreHorizontal size={17} /></button>{menuOpen === booking.reference && <div className="context-menu">{!booking.paymentAttemptId && <><button onClick={() => onRemarks(booking)}><ClipboardList size={15} /> Add remarks</button><button onClick={() => onReceipt(booking)}><WalletCards size={15} /> Show receipt</button><button onClick={() => onReschedule(booking)}><CalendarDays size={15} /> Reschedule</button></>}{canApproveRequest && <button className="confirm" onClick={() => onConfirm(booking)}><Check size={15} /> Approve &amp; send payment details</button>}{paymentSubmitted && <button className="confirm" onClick={() => onConfirm(booking)}><Check size={15} /> Verify payment</button>}{!booking.paymentAttemptId && booking.status === 'Pending' && <button className="confirm" onClick={() => onConfirm(booking)}><Check size={15} /> Confirm booking</button>}{booking.status !== 'Cancelled' && canRejectRequest && <button className="reject" onClick={() => onReject(booking)}><X size={15} /> {paymentSubmitted ? 'Return proof for correction' : booking.paymentAttemptId ? 'Reject request' : 'Reject booking'}</button>}</div>}</td></tr>;
 }
 
 function ConfirmBookingModal({ booking, onKeep, onConfirm }: { booking: Booking; onKeep: () => void; onConfirm: () => void }) {
   const [paymentVerified, setPaymentVerified] = useState(false);
+  const payMongoVerified = booking.paymentStatus === 'Paid' && /paymongo/i.test(booking.paymentMethod || '');
+  const paymentSubmitted = booking.paymentStatus === 'PaymentSubmitted';
+  const approvalRequest = Boolean(booking.paymentAttemptId) && !paymentSubmitted;
+  const canConfirm = payMongoVerified || paymentVerified;
 
   return <div className="modal-backdrop confirm-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onKeep(); }}>
     <div className="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-booking-title">
-      <h2 id="confirm-booking-title">Confirm this booking?</h2>
-      <p>{booking.reference}: verify the payment reference and exact amount in the official payment account before confirming. Uploaded screenshots alone do not prove that payment was received.</p>
-      <label className="loyalty-amount-verification">
+      <h2 id="confirm-booking-title">{approvalRequest ? 'Approve booking request?' : 'Confirm this booking?'}</h2>
+      <p>{approvalRequest
+        ? 'The customer will receive the venue’s payment instructions after approval. The court time will be held for 24 hours while they send payment and upload proof.'
+        : paymentSubmitted
+        ? 'Check the venue account directly and confirm the exact amount was received before marking this booking paid.'
+        : payMongoVerified
+        ? `${booking.reference}: PayMongo confirmed the exact GCash payment amount.`
+        : `${booking.reference}: verify the payment reference and exact amount in the official payment account. Uploaded screenshots alone do not prove that payment was received.`}</p>
+      {!approvalRequest && !payMongoVerified && <label className="loyalty-amount-verification">
         <input type="checkbox" checked={paymentVerified} onChange={(event) => setPaymentVerified(event.target.checked)} />
-        <span>I verified the payment reference and exact amount in the official account.</span>
-      </label>
+        <span>{paymentSubmitted ? 'I verified the exact transfer in the venue account.' : 'I verified the payment reference and exact amount in the official account.'}</span>
+      </label>}
       <div className="confirm-actions">
         <button className="keep-button" onClick={onKeep}>Keep</button>
-        <button className="confirm-button" disabled={!paymentVerified} onClick={onConfirm}>Confirm booking</button>
+        <button className="confirm-button" disabled={!approvalRequest && !canConfirm} onClick={onConfirm}>{approvalRequest ? 'Approve & send payment details' : paymentSubmitted ? 'Confirm payment & booking' : 'Confirm booking'}</button>
       </div>
     </div>
   </div>;
 }
 
 function RejectBookingModal({ booking, onKeep, onReject }: { booking: Booking; onKeep: () => void; onReject: () => void }) {
-  return <div className="modal-backdrop confirm-backdrop"><div className="confirm-modal" role="dialog" aria-modal="true"><h2>Reject this booking?</h2><p>{booking.reference} will be marked as cancelled.</p><div className="confirm-actions"><button className="keep-button" onClick={onKeep}>Keep</button><button className="reject-confirm-button" onClick={onReject}>Reject booking</button></div></div></div>;
+  if (booking.paymentAttemptId) {
+    const proofSubmitted = booking.paymentStatus === 'PaymentSubmitted';
+    const previouslyReturned = Boolean(booking.paymentProofRejectedReason);
+    return <div className="modal-backdrop confirm-backdrop"><div className="confirm-modal" role="dialog" aria-modal="true"><h2>{proofSubmitted ? 'Return this proof for correction?' : 'Reject this request?'}</h2><p>{proofSubmitted
+      ? 'This returns the request to the customer for corrected proof; it does not verify or refund any transfer. Check the venue account before taking action on funds.'
+      : previouslyReturned
+        ? 'No payment was taken through Courtflow, but proof was previously submitted. Verify whether a direct transfer arrived and arrange any refund manually before closing the request.'
+        : 'No payment has been taken through Courtflow. The customer will be notified that the request was not approved.'}</p><div className="confirm-actions"><button className="keep-button" onClick={onKeep}>Keep</button><button className="reject-confirm-button" onClick={onReject}>{proofSubmitted ? 'Return proof' : 'Reject request'}</button></div></div></div>;
+  }
+  const hasPayMongoPayment = booking.paymentStatus === 'Paid' && /paymongo/i.test(booking.paymentMethod || '');
+  const hasManualPayment = booking.paymentStatus === 'Paid' && !hasPayMongoPayment;
+  return <div className="modal-backdrop confirm-backdrop"><div className="confirm-modal" role="dialog" aria-modal="true"><h2>Reject this booking?</h2><p>{hasPayMongoPayment
+    ? 'PayMongo will refund the paid amount to the customer’s original GCash wallet. The booking stays pending until PayMongo confirms the refund.'
+    : hasManualPayment
+      ? 'This direct payment cannot be refunded automatically. You will need to arrange the refund through the venue account.'
+      : 'No payment has been taken for this booking request.'}</p><div className="confirm-actions"><button className="keep-button" onClick={onKeep}>Keep</button><button className="reject-confirm-button" onClick={onReject}>Reject booking</button></div></div></div>;
 }
 
 function RemarksModal({ booking, onClose, onSave }: { booking: Booking; onClose: () => void; onSave: (remarks: string) => void }) {
@@ -708,7 +803,7 @@ function ReceiptModal({ booking, onClose }: { booking: Booking; onClose: () => v
     : 'Convenience fee';
   const feeValue = fee.payer === 'player' ? formatCurrency(fee.amount) : 'Covered by venue';
   const downloadReceipt = () => {
-    const receipt = `MATCH POINT RECEIPT\n\nInvoice: ${booking.reference}\nCustomer: ${booking.customer}\nCustomer type: ${booking.customerType}\nCourt: ${booking.court}\nDate: ${booking.date}\nTime: ${booking.time}\nAmount: ${booking.amount}\n${feeLabel}: ${feeValue}\nStatus: ${booking.status}\n`;
+    const receipt = `MATCH POINT RECEIPT\n\nInvoice: ${booking.reference}\nCustomer: ${booking.customer}\nCustomer type: ${booking.customerType}\nCourt: ${booking.court}\nDate: ${booking.date}\nTime: ${booking.time}\nAmount: ${booking.amount}\n${feeLabel}: ${feeValue}\nPayment status: ${booking.paymentStatus || 'Not recorded'}\nRefund status: ${booking.refundStatus || 'Not applicable'}\nStatus: ${booking.status}\n`;
     const url = URL.createObjectURL(new Blob([receipt], { type: 'text/plain;charset=utf-8' }));
     const link = document.createElement('a');
     link.href = url;
@@ -716,7 +811,7 @@ function ReceiptModal({ booking, onClose }: { booking: Booking; onClose: () => v
     link.click();
     URL.revokeObjectURL(url);
   };
-  return <div className="modal-backdrop"><div className="action-modal"><button className="modal-close" onClick={onClose}><X size={17} /></button><h2>Booking receipt</h2><div className="receipt-details"><span><b>{booking.reference}</b><em>{booking.status}</em></span><span>Customer<b>{booking.customer}</b></span><span>Customer type<b>{booking.customerType}</b></span><span>Court<b>{booking.court}</b></span><span>Schedule<b>{booking.date}, {booking.time}</b></span><span>Amount<b>{booking.amount}</b></span><span>{feeLabel}<b>{feeValue}</b></span></div><button className="confirm-button receipt-download" onClick={downloadReceipt}>Download receipt</button></div></div>;
+  return <div className="modal-backdrop"><div className="action-modal"><button className="modal-close" onClick={onClose}><X size={17} /></button><h2>Booking receipt</h2><div className="receipt-details"><span><b>{booking.reference}</b><em>{booking.status}</em></span><span>Customer<b>{booking.customer}</b></span><span>Customer type<b>{booking.customerType}</b></span><span>Court<b>{booking.court}</b></span><span>Schedule<b>{booking.date}, {booking.time}</b></span><span>Amount<b>{booking.amount}</b></span><span>{feeLabel}<b>{feeValue}</b></span><span>Payment status<b>{booking.paymentStatus || 'Not recorded'}</b></span><span>Refund status<b>{booking.refundStatus || 'Not applicable'}</b></span></div><button className="confirm-button receipt-download" onClick={downloadReceipt}>Download receipt</button></div></div>;
 }
 
 function RescheduleModal({ booking, onClose, onSave }: { booking: Booking; onClose: () => void; onSave: (date: string, dateLabel: string, time: string, startAt: string, endAt: string) => void }) {
@@ -750,7 +845,10 @@ function RescheduleModal({ booking, onClose, onSave }: { booking: Booking; onClo
 }
 
 function ProofModal({ booking, onClose }: { booking: Booking; onClose: () => void }) {
-  return <div className="modal-backdrop"><div className="action-modal proof-modal"><button className="modal-close" onClick={onClose}><X size={17} /></button><h2>Payment proof</h2><p>{booking.reference}</p><p>Payment reference: {booking.paymentReference || 'Not provided'}</p><p>Verify the reference and amount in the official payment account; an image cannot prove receipt.</p><div className="proof-preview">{booking.proofImage ? <img src={booking.proofImage} alt={`Payment proof submitted by ${booking.customer}`} /> : <><ShieldCheck size={38} /><strong>GCash payment screenshot</strong></>}<span>{booking.customer} · {booking.amount}</span></div><button className="confirm-button" onClick={onClose}>Done</button></div></div>;
+  const isPayMongoPayment = booking.paymentStatus === 'Paid' && /paymongo/i.test(booking.paymentMethod || '');
+  return <div className="modal-backdrop"><div className="action-modal proof-modal"><button className="modal-close" onClick={onClose}><X size={17} /></button><h2>Payment details</h2><p>{booking.reference}</p><p>Payment method: {booking.paymentMethod || 'Not provided'}</p><p>Payment reference: {booking.paymentReference || 'Not provided'}</p><p>{isPayMongoPayment
+    ? 'PayMongo confirmed the payment and exact amount for this booking.'
+    : 'This is a manual payment. Verify the reference and amount in the official payment account; an image cannot prove receipt.'}</p><div className="proof-preview">{booking.proofImage ? <img src={booking.proofImage} alt={`Payment proof submitted by ${booking.customer}`} /> : <><ShieldCheck size={38} /><strong>{isPayMongoPayment ? 'GCash payment verified by PayMongo' : 'No payment screenshot available'}</strong></>}<span>{booking.customer} · {booking.amount} · {booking.refundStatus ? `Refund ${booking.refundStatus}` : booking.paymentStatus || 'Payment unverified'}</span></div><button className="confirm-button" onClick={onClose}>Done</button></div></div>;
 }
 
 type CourtSettings = {
@@ -762,9 +860,7 @@ type CourtSettings = {
   published: boolean;
   hourlyRate: number;
   regularDayRate: number;
-  memberDayRate: number;
   regularNightRate: number;
-  memberNightRate: number;
   advanceLimit: number;
   scheduleStart?: string;
   scheduleEnd?: string;
@@ -782,9 +878,7 @@ const DEFAULT_COURT_SETTINGS: CourtSettings = {
   published: true,
   hourlyRate: 550,
   regularDayRate: LOYALTY_REGULAR_RATE,
-  memberDayRate: LOYALTY_MEMBER_RATE,
   regularNightRate: LOYALTY_REGULAR_RATE,
-  memberNightRate: LOYALTY_MEMBER_RATE,
   advanceLimit: 0,
 };
 
@@ -899,9 +993,7 @@ function CourtsView({ bookings }: { bookings: Booking[] }) {
         ...court,
         image: court.image || (court.name === 'Court' ? '/court-1.jpg' : ''),
         regularDayRate: court.regularDayRate ?? LOYALTY_REGULAR_RATE,
-        memberDayRate: court.memberDayRate ?? LOYALTY_MEMBER_RATE,
         regularNightRate: court.regularNightRate ?? LOYALTY_REGULAR_RATE,
-        memberNightRate: court.memberNightRate ?? LOYALTY_MEMBER_RATE,
       }));
     }
     return [DEFAULT_COURT_SETTINGS];
@@ -916,9 +1008,7 @@ function CourtsView({ bookings }: { bookings: Booking[] }) {
   const [published, setPublished] = useState(courts[0].published);
   const [hourlyRate, setHourlyRate] = useState(courts[0].hourlyRate);
   const [regularDayRate, setRegularDayRate] = useState(String(courts[0].regularDayRate));
-  const [memberDayRate, setMemberDayRate] = useState(String(courts[0].memberDayRate));
   const [regularNightRate, setRegularNightRate] = useState(String(courts[0].regularNightRate));
-  const [memberNightRate, setMemberNightRate] = useState(String(courts[0].memberNightRate));
   const [advanceLimit, setAdvanceLimit] = useState(courts[0].advanceLimit);
   const [scheduleStart, setScheduleStart] = useState('06:00');
   const [scheduleEnd, setScheduleEnd] = useState('24:00');
@@ -1034,9 +1124,7 @@ function CourtsView({ bookings }: { bookings: Booking[] }) {
       published,
       hourlyRate,
       regularDayRate: Math.max(0, Number(regularDayRate) || 0),
-      memberDayRate: Math.max(0, Number(memberDayRate) || 0),
       regularNightRate: Math.max(0, Number(regularNightRate) || 0),
-      memberNightRate: Math.max(0, Number(memberNightRate) || 0),
       advanceLimit,
       scheduleStart,
       scheduleEnd,
@@ -1117,9 +1205,7 @@ function CourtsView({ bookings }: { bookings: Booking[] }) {
     setPublished(true);
     setHourlyRate(550);
     setRegularDayRate(String(LOYALTY_REGULAR_RATE));
-    setMemberDayRate(String(LOYALTY_MEMBER_RATE));
     setRegularNightRate(String(LOYALTY_REGULAR_RATE));
-    setMemberNightRate(String(LOYALTY_MEMBER_RATE));
     setAdvanceLimit(0);
     setScheduleStart('06:00');
     setScheduleEnd('24:00');
@@ -1135,9 +1221,7 @@ function CourtsView({ bookings }: { bookings: Booking[] }) {
     setPublished(court.published);
     setHourlyRate(court.hourlyRate);
     setRegularDayRate(String(court.regularDayRate));
-    setMemberDayRate(String(court.memberDayRate));
     setRegularNightRate(String(court.regularNightRate));
-    setMemberNightRate(String(court.memberNightRate));
     setAdvanceLimit(court.advanceLimit);
     setScheduleStart(court.scheduleStart || '06:00');
     setScheduleEnd(court.scheduleEnd || '24:00');
@@ -1164,7 +1248,7 @@ function CourtsView({ bookings }: { bookings: Booking[] }) {
     <p className="court-drag-note">⋮⋮ Drag the handle to reorder — this is the order players see when booking.</p>
     <div className="court-card-grid">{courts.map((court, index) => <article className="court-card" key={court.name}>
       <div className="court-card-photo">{court.image ? <img src={court.image} alt={`${court.name} court photo`} /> : null}<span className="court-index">{index + 1}</span><span className="court-active">{court.published ? '● Active' : '○ Hidden'}</span></div>
-      <div className="court-card-body"><h3>{court.name}</h3><div className="court-tags"><span>{court.environment}</span><span>{court.surface}</span></div><p>{court.description}</p><div className="court-rate-summary"><strong>6 AM–5 PM</strong><span>Regular ₱{court.regularDayRate}/hr · Member ₱{court.memberDayRate}/hr</span><strong>5 PM–12 MN</strong><span>Regular ₱{court.regularNightRate}/hr · Member ₱{court.memberNightRate}/hr</span></div><button onClick={() => beginEditCourt(court)}><Pencil size={13} /> Edit</button></div>
+      <div className="court-card-body"><h3>{court.name}</h3><div className="court-tags"><span>{court.environment}</span><span>{court.surface}</span></div><p>{court.description}</p><div className="court-rate-summary"><strong>6 AM–5 PM</strong><span>₱{court.regularDayRate}/hr · Loyalty members save up to ₱{LOYALTY_HOURLY_DISCOUNT}/hr</span><strong>5 PM–12 MN</strong><span>₱{court.regularNightRate}/hr · Loyalty members save up to ₱{LOYALTY_HOURLY_DISCOUNT}/hr</span></div><button onClick={() => beginEditCourt(court)}><Pencil size={13} /> Edit</button></div>
     </article>)}</div>
   </div>;
 
@@ -1180,15 +1264,16 @@ function CourtsView({ bookings }: { bookings: Booking[] }) {
           <div className="day-copy"><span>Applies to selected day</span><label>Copy schedule<select value={copyScheduleTarget} onChange={(event) => setCopyScheduleTarget(event.target.value)}>{['All days','Weekdays','Weekends','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'].map((item) => <option key={item}>{item}</option>)}</select><button type="button" onClick={copySchedule}>Copy</button></label></div>
           <div className="week-tabs">{['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'].map((day) => <button key={day} className={selectedDay === day ? 'active' : ''} onClick={() => selectScheduleDay(day)}>{day.slice(0,3)}</button>)}</div>
           <div className="schedule-row"><strong>{selectedDay}</strong><label>Start<input type="time" value={scheduleStart} onChange={(event) => updateSelectedDaySchedule('start', event.target.value)} /></label><span>to</span><label>End<input type="time" value={scheduleEnd === '24:00' ? '23:59' : scheduleEnd} onChange={(event) => updateSelectedDaySchedule('end', event.target.value)} /></label></div>
+          <p className="settings-help">Active loyalty members save up to ₱{LOYALTY_HOURLY_DISCOUNT} per booked hour.</p>
           <div className="booking-rate-grid">
-            <div><strong>6 AM – 5 PM</strong><label>Regular ₱/hour<input type="number" min="0" value={regularDayRate} onChange={(event) => setRegularDayRate(event.target.value)} /></label><label>Member ₱/hour<input type="number" min="0" value={memberDayRate} onChange={(event) => setMemberDayRate(event.target.value)} /></label></div>
-            <div><strong>5 PM – 12 MN</strong><label>Regular ₱/hour<input type="number" min="0" value={regularNightRate} onChange={(event) => setRegularNightRate(event.target.value)} /></label><label>Member ₱/hour<input type="number" min="0" value={memberNightRate} onChange={(event) => setMemberNightRate(event.target.value)} /></label></div>
+            <div><strong>6 AM – 5 PM</strong><label>Regular ₱/hour<input type="number" min="0" value={regularDayRate} onChange={(event) => setRegularDayRate(event.target.value)} /></label></div>
+            <div><strong>5 PM – 12 MN</strong><label>Regular ₱/hour<input type="number" min="0" value={regularNightRate} onChange={(event) => setRegularNightRate(event.target.value)} /></label></div>
           </div>
         </section>
         <section className="court-editor-card"><div className="court-editor-card-title"><span>04</span><div><h3>Special dates</h3><p>Close dates or set custom hours that override the weekly schedule.</p></div></div><div className="special-layout"><div className="court-calendar"><div className="court-calendar-heading"><button onClick={() => calendarMonth === 0 ? (setCalendarMonth(11), setCalendarYear((year) => year - 1)) : setCalendarMonth((month) => month - 1)}>‹</button><strong>{monthNames[calendarMonth]} {calendarYear}</strong><button onClick={() => calendarMonth === 11 ? (setCalendarMonth(0), setCalendarYear((year) => year + 1)) : setCalendarMonth((month) => month + 1)}>›</button></div><div className="court-calendar-grid"><span>Su</span><span>Mo</span><span>Tu</span><span>We</span><span>Th</span><span>Fr</span><span>Sa</span>{calendarCells.map((day, index) => day ? <button key={`${day}-${index}`} className={selectedClosureDate === `${calendarYear}-${String(calendarMonth + 1).padStart(2,'0')}-${String(day).padStart(2,'0')}` ? 'selected' : ''} onClick={() => setSelectedClosureDate(`${calendarYear}-${String(calendarMonth + 1).padStart(2,'0')}-${String(day).padStart(2,'0')}`)}>{day}</button> : <i key={`blank-${index}`} />)}</div></div><div className="closure-list">{closures.map((closure) => <div className="closure-card" key={closure.id}><span><i />{closure.date}</span><strong>{closure.closedAllDay ? 'Closed all day' : `${closure.start} – ${closure.end}`}</strong><button onClick={() => removeClosure(closure.id)}><X size={13} /></button></div>)}<button className="add-closure" onClick={addClosure}>＋ Add override</button></div></div></section>
       </main>
+      <div className="court-editor-footer"><button onClick={() => setEditing(false)}>Cancel</button><button onClick={saveCourt}>Save Changes ✓</button></div>
     </div>
-    <div className="court-editor-footer"><button onClick={() => setEditing(false)}>Cancel</button><button onClick={saveCourt}>Save Changes ✓</button></div>
     {saveMessage && <div className="toast" role="status" aria-live="polite"><Check size={17} /><span>{saveMessage}</span></div>}
   </div>;
 }
@@ -1203,9 +1288,7 @@ function CourtModal({ onClose }: { onClose: () => void }) {
     }
   });
   const [regularDayRate, setRegularDayRate] = useState(String(LOYALTY_REGULAR_RATE));
-  const [memberDayRate, setMemberDayRate] = useState(String(LOYALTY_MEMBER_RATE));
   const [regularNightRate, setRegularNightRate] = useState(String(LOYALTY_REGULAR_RATE));
-  const [memberNightRate, setMemberNightRate] = useState(String(LOYALTY_MEMBER_RATE));
   const [courtImage, setCourtImage] = useState('');
   const [saved, setSaved] = useState(false);
   const [saveError, setSaveError] = useState('');
@@ -1230,9 +1313,7 @@ function CourtModal({ onClose }: { onClose: () => void }) {
         published: true,
         hourlyRate: 550,
         regularDayRate: Number(regularDayRate),
-        memberDayRate: Number(memberDayRate),
         regularNightRate: Number(regularNightRate),
-        memberNightRate: Number(memberNightRate),
         advanceLimit: 0,
       };
       if (courts.some((item) => item.name.trim().toLowerCase() === court.name.trim().toLowerCase())) {
@@ -1249,7 +1330,7 @@ function CourtModal({ onClose }: { onClose: () => void }) {
       setSaveError(error instanceof Error ? error.message : 'The court could not be added.');
     }
   };
-  return <div className="modal-backdrop"><div className="action-modal"><button className="modal-close" onClick={onClose}><X size={17} /></button><h2>{saved ? 'Court added' : 'Add court'}</h2><p>Create a new court and set its regular and member rates.</p><label className="action-field">Court name<input value={name} onChange={(event) => setName(event.target.value)} /></label><label className="court-photo-upload"><Pencil size={15} /><span>{courtImage ? 'Replace court photo' : 'Add court photo'}</span><input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => updateCourtImage(event.target.files?.[0])} /></label>{courtImage && <img className="court-photo-modal-preview" src={courtImage} alt="New court preview" />}<div className="range-fields"><label className="action-field">Regular · 6 AM–5 PM<input type="number" min="0" value={regularDayRate} onChange={(event) => setRegularDayRate(event.target.value)} /></label><label className="action-field">Member · 6 AM–5 PM<input type="number" min="0" value={memberDayRate} onChange={(event) => setMemberDayRate(event.target.value)} /></label><label className="action-field">Regular · 5 PM–12 MN<input type="number" min="0" value={regularNightRate} onChange={(event) => setRegularNightRate(event.target.value)} /></label><label className="action-field">Member · 5 PM–12 MN<input type="number" min="0" value={memberNightRate} onChange={(event) => setMemberNightRate(event.target.value)} /></label></div>{saveError && <p className="checkout-error" role="alert">{saveError}</p>}<div className="confirm-actions"><button className="keep-button" onClick={onClose}>Close</button><button className="confirm-button" disabled={saved} onClick={() => { void addCourt(); }}>{saved ? 'Added' : 'Add court'}</button></div></div></div>;
+  return <div className="modal-backdrop"><div className="action-modal"><button className="modal-close" onClick={onClose}><X size={17} /></button><h2>{saved ? 'Court added' : 'Add court'}</h2><p>Set regular hourly rates. Active loyalty members save up to ₱{LOYALTY_HOURLY_DISCOUNT} per booked hour.</p><label className="action-field">Court name<input value={name} onChange={(event) => setName(event.target.value)} /></label><label className="court-photo-upload"><Pencil size={15} /><span>{courtImage ? 'Replace court photo' : 'Add court photo'}</span><input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => updateCourtImage(event.target.files?.[0])} /></label>{courtImage && <img className="court-photo-modal-preview" src={courtImage} alt="New court preview" />}<div className="range-fields"><label className="action-field">Regular · 6 AM–5 PM<input type="number" min="0" value={regularDayRate} onChange={(event) => setRegularDayRate(event.target.value)} /></label><label className="action-field">Regular · 5 PM–12 MN<input type="number" min="0" value={regularNightRate} onChange={(event) => setRegularNightRate(event.target.value)} /></label></div>{saveError && <p className="checkout-error" role="alert">{saveError}</p>}<div className="confirm-actions"><button className="keep-button" onClick={onClose}>Close</button><button className="confirm-button" disabled={saved} onClick={() => { void addCourt(); }}>{saved ? 'Added' : 'Add court'}</button></div></div></div>;
 }
 
 function CustomRangeModal({ initialRange, onClose, onApply }: { initialRange: CustomDateRange | null; onClose: () => void; onApply: (range: CustomDateRange) => void }) {
@@ -1461,7 +1542,10 @@ function LoyaltyView({ bookings }: { bookings: Booking[] }) {
   const [programSettingsNotice, setProgramSettingsNotice] = useState('');
   const [expiryDateDraft, setExpiryDateDraft] = useState('');
   const members = useMemo(() => buildLoyaltyMembers(bookings, now, applications), [applications, bookings, now]);
-  const pendingApplications = applications.filter((application) => application.membershipStatus === 'PendingReview');
+  const pendingApplications = applications.filter((application) =>
+    application.membershipStatus === 'PendingReview'
+    || application.membershipStatus === 'ApprovedForPayment'
+    || application.refundStatus === 'manual_required');
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 15000);
@@ -1538,11 +1622,47 @@ function LoyaltyView({ bookings }: { bookings: Booking[] }) {
     try {
       const currentApplications = await loadAdminLoyaltyMemberships(supabase);
       const target = currentApplications.find((item) => item.id === application.id);
-      if (!target || target.membershipStatus !== 'PendingReview') {
-        throw new Error('This membership request is no longer pending review.');
+      if (!target || !['PendingReview', 'ApprovedForPayment'].includes(target.membershipStatus || '')) {
+        throw new Error('This membership request is no longer awaiting payment review.');
       }
-      if (approve && !amountVerified) {
-        throw new Error('Confirm that the exact expected amount was received before approving.');
+      if (target.paymentAttemptId) {
+        if (target.paymentStatus === 'CheckoutPending') {
+          throw new Error('The customer has started checkout. Wait for the payment result before changing this request.');
+        }
+        if (target.paymentStatus === 'PaymentSubmitted') {
+          if (approve) {
+            if (!amountVerified) throw new Error('Confirm that the transfer arrived in the venue account before activating this membership.');
+            await confirmCustomerManualPayment(supabase, 'loyalty_membership', target.paymentAttemptId);
+          } else {
+            await rejectCustomerManualPaymentProof(supabase, 'loyalty_membership', target.paymentAttemptId);
+          }
+          setApplications(await loadAdminLoyaltyMemberships(supabase));
+          setReviewNotice(approve
+            ? `${target.name}'s payment was verified and the membership is active.`
+            : `${target.name}'s proof was returned for correction. The customer has 24 hours to resubmit.`);
+          return;
+        }
+        await reviewCustomerProductRequest(supabase, 'loyalty_membership', target.paymentAttemptId, approve);
+        setApplications(await loadAdminLoyaltyMemberships(supabase));
+        setVerifiedPayments((current) => current.filter((id) => id !== target.id));
+        setReviewNotice(approve
+          ? `${target.name}'s request was approved. The customer can now pay using the venue's payment instructions and upload proof within 24 hours.`
+          : target.paymentProofRejectedReason
+            ? `${target.name}'s request was rejected. Because proof was previously submitted, verify whether a direct transfer arrived and arrange any refund manually.`
+            : `${target.name}'s request was rejected before payment; no refund is needed.`);
+        return;
+      }
+      const paymentVerified = target.paymentStatus === 'Paid';
+      if (approve && !paymentVerified && !amountVerified) {
+        throw new Error('Confirm that the exact expected amount was received before approving this legacy manual payment.');
+      }
+      if (!approve && paymentVerified && /paymongo/i.test(target.paymentMethod || '')) {
+        const refund = await requestCustomerProductRefund(supabase, 'loyalty_membership', target.id);
+        const updatedApplications = await loadAdminLoyaltyMemberships(supabase);
+        setApplications(updatedApplications);
+        setVerifiedPayments((current) => current.filter((id) => id !== target.id));
+        setReviewNotice(refund.message || `Refund status: ${refund.refundStatus}.`);
+        return;
       }
       const reviewedAt = new Date();
       const reviewed = approve
@@ -1556,7 +1676,7 @@ function LoyaltyView({ bookings }: { bookings: Booking[] }) {
           ).toISOString(),
           paymentApprovedAt: reviewedAt.toISOString(),
         }
-        : { ...target, membershipStatus: 'Rejected' as const };
+        : { ...target, membershipStatus: 'Rejected' as const, refundStatus: 'manual_required' };
       const saved = await updateAdminLoyaltyMembership(supabase, reviewed);
       const updatedApplications = applications.map((item) => item.id === target.id
         ? { ...saved, proofImage: target.proofImage }
@@ -1565,7 +1685,7 @@ function LoyaltyView({ bookings }: { bookings: Booking[] }) {
       setVerifiedPayments((current) => current.filter((id) => id !== target.id));
       setReviewNotice(approve
         ? `${target.name}'s membership is active for ${target.membershipDurationMonths ?? LOYALTY_MEMBERSHIP_MONTHS} months.`
-        : `${target.name}'s payment request was rejected.`);
+        : `${target.name}'s request was rejected. Arrange any manual refund through the original payment account.`);
     } catch (error) {
       console.error('Unable to review the loyalty membership payment.', error);
       setReviewError(error instanceof Error ? error.message : 'The membership request could not be updated.');
@@ -1620,7 +1740,7 @@ function LoyaltyView({ bookings }: { bookings: Booking[] }) {
   const slug = (status: LoyaltyStatus) => status.toLowerCase().replace(/\s+/g, '-');
 
   return <div className="loyalty-page">
-    <div className="loyalty-heading"><div><div className="eyebrow">MATCH POINT · MEMBERSHIP</div><h1>Loyalty Card</h1><p>Review membership payment proofs, approve paid cards, and track stamps and expiry dates.</p></div></div>
+    <div className="loyalty-heading"><div><div className="eyebrow">MATCH POINT · MEMBERSHIP</div><h1>Loyalty Card</h1><p>Review membership requests before payment, then track active cards, stamps, and expiry dates.</p></div></div>
     <div className="loyalty-summary">
       <div><small>TOTAL MEMBERS</small><strong>{members.length}</strong></div>
       <div><small>NEW MEMBERS</small><strong>{count('New')}</strong></div>
@@ -1638,22 +1758,33 @@ function LoyaltyView({ bookings }: { bookings: Booking[] }) {
       </div>
       {programSettingsError && <p className="loyalty-review-message error" role="alert">{programSettingsError}</p>}
       {programSettingsNotice && <p className="loyalty-review-message" role="status">{programSettingsNotice}</p>}
-      <small className="loyalty-review-warning">Customers are shown the exact amount to pay. Verify that exact amount in the official payment account before approving.</small>
+      <small className="loyalty-review-warning">Customers pay directly using the venue&apos;s payment details after approval. Verify received funds before confirming.</small>
     </section>
     {(pendingApplications.length > 0 || reviewError || reviewNotice) && <section className="loyalty-payment-review">
-      <div className="loyalty-payment-review-heading"><div><h2>Membership payments pending review</h2><p>Check each submitted amount against the value shown for that request in the official GCash account.</p></div><b>{pendingApplications.length} pending</b></div>
+      <div className="loyalty-payment-review-heading"><div><h2>Membership requests &amp; payment status</h2><p>Approve requests to share the payment instructions. Customers have 24 hours to submit proof. Direct transfers that may need a manual refund stay listed for follow-up.</p></div><b>{pendingApplications.length} items</b></div>
       {reviewError && <p className="loyalty-review-message error" role="alert">{reviewError}</p>}
       {reviewNotice && <p className="loyalty-review-message" role="status">{reviewNotice}</p>}
       {pendingApplications.map((application) => <article className="loyalty-payment-application" key={application.id}>
-        <div className="loyalty-payment-applicant"><strong>{application.name}</strong><span>{application.email || application.phone}</span><small>Submitted {application.paymentSubmittedAt ? formatLoyaltyDate(new Date(application.paymentSubmittedAt)) : 'date unavailable'}</small><b>Expected exact payment: ₱{formatLoyaltyAmount(application.expectedPaymentAmount ?? LOYALTY_MEMBERSHIP_FEE)}</b><b>Reference: {application.paymentReference || 'Missing'}</b></div>
-        {application.proofImage ? <a href={application.proofImage} target="_blank" rel="noreferrer"><img src={application.proofImage} alt={`Payment proof from ${application.name}`} /></a> : <span className="loyalty-missing-proof">No payment proof</span>}
-        <div className="loyalty-payment-actions">
-          <label className="loyalty-amount-verification"><input type="checkbox" checked={verifiedPayments.includes(application.id)} onChange={(event) => setVerifiedPayments((current) => event.target.checked ? [...current, application.id] : current.filter((id) => id !== application.id))} /><span>I verified the payment reference and exact amount in the official account</span></label>
-          <button disabled={!application.paymentReference || !application.proofImage || !verifiedPayments.includes(application.id)} onClick={() => reviewApplication(application, true, verifiedPayments.includes(application.id))}>Approve &amp; activate</button>
-          <button onClick={() => reviewApplication(application, false)}>Reject</button>
-        </div>
+        <div className="loyalty-payment-applicant"><strong>{application.name}</strong><span>{application.email || application.phone}</span><small>Submitted {application.paymentSubmittedAt ? formatLoyaltyDate(new Date(application.paymentSubmittedAt)) : 'date unavailable'}</small><b>Amount due: ₱{formatLoyaltyAmount(application.expectedPaymentAmount ?? LOYALTY_MEMBERSHIP_FEE)}</b><b>{application.paymentAttemptId ? `Request reference: ${application.paymentAttemptReference}` : `Payment reference: ${application.paymentReference || application.paymentAttemptReference || 'Missing'}`}</b><b>{application.paymentAttemptId
+          ? application.refundStatus === 'manual_required'
+            ? 'Rejected · verify direct transfer and arrange any manual refund'
+            : application.paymentStatus === 'PaymentExpired'
+            ? 'Previous payment window expired · reapproval needed'
+            : application.paymentStatus === 'PaymentSubmitted'
+              ? 'Proof submitted · verify funds in the venue account'
+            : application.membershipStatus === 'ApprovedForPayment'
+              ? 'Approved · awaiting customer payment proof'
+              : 'No payment taken · awaiting review'
+          : application.paymentStatus === 'Paid' ? 'Payment confirmed' : 'Legacy manual payment'}</b>{application.paymentMethod && <b>Method: {application.paymentMethod}</b>}{application.paymentReference && <b>Transfer reference: {application.paymentReference}</b>}{application.paymentProofRejectedReason && <small>Previous proof returned: {application.paymentProofRejectedReason}</small>}{application.refundStatus && application.refundStatus !== 'none' && <b>Refund: {application.refundStatus.replace(/_/g, ' ')}</b>}{application.refundError && <small role="alert">Refund: {application.refundError}</small>}</div>
+        {application.proofImage ? <a href={application.proofImage} target="_blank" rel="noreferrer"><img src={application.proofImage} alt={`Payment proof submitted by ${application.name}`} /></a> : <span className="loyalty-missing-proof">{application.refundStatus === 'manual_required' ? 'Check for a direct transfer; arrange any refund manually' : application.paymentAttemptId ? 'No payment proof submitted' : application.paymentStatus === 'Paid' ? 'Payment confirmed' : 'Legacy manual payment'}</span>}
+        {(application.membershipStatus === 'PendingReview' || application.paymentStatus === 'PaymentSubmitted' || application.paymentStatus === 'PaymentExpired') && <div className="loyalty-payment-actions">
+          {application.paymentStatus === 'PaymentSubmitted' && <label className="loyalty-amount-verification"><input type="checkbox" checked={verifiedPayments.includes(application.id)} onChange={(event) => setVerifiedPayments((current) => event.target.checked ? [...current, application.id] : current.filter((id) => id !== application.id))} /><span>I verified the exact transfer in the venue account</span></label>}
+          {!application.paymentAttemptId && application.paymentStatus !== 'Paid' && <label className="loyalty-amount-verification"><input type="checkbox" checked={verifiedPayments.includes(application.id)} onChange={(event) => setVerifiedPayments((current) => event.target.checked ? [...current, application.id] : current.filter((id) => id !== application.id))} /><span>I verified this legacy payment reference and exact amount</span></label>}
+          <button disabled={application.paymentStatus === 'PaymentSubmitted' && !verifiedPayments.includes(application.id) || !application.paymentAttemptId && application.paymentStatus !== 'Paid' && (!application.paymentReference || !application.proofImage || !verifiedPayments.includes(application.id))} onClick={() => reviewApplication(application, true, verifiedPayments.includes(application.id))}>{application.paymentStatus === 'PaymentSubmitted' ? 'Verify payment & activate' : application.paymentStatus === 'PaymentExpired' ? 'Reapprove & resend details' : application.paymentAttemptId ? 'Approve & send payment details' : 'Approve & activate'}</button>
+          <button onClick={() => reviewApplication(application, false)}>{application.paymentStatus === 'PaymentSubmitted' ? 'Return proof for correction' : application.paymentAttemptId ? application.paymentProofRejectedReason ? 'Reject & check for transfer' : 'Reject request' : application.paymentStatus === 'Paid' ? /paymongo/i.test(application.paymentMethod || '') ? 'Reject & refund' : 'Reject & arrange manual refund' : 'Reject'}</button>
+        </div>}
       </article>)}
-      <small className="loyalty-review-warning">Screenshots are not proof of receipt by themselves. Verify the reference and exact amount in the official account.</small>
+      <small className="loyalty-review-warning">Verify the transfer in the venue account. An uploaded screenshot alone does not confirm receipt.</small>
     </section>}
     <div className="loyalty-layout">
       <section className="loyalty-list">
@@ -1666,7 +1797,7 @@ function LoyaltyView({ bookings }: { bookings: Booking[] }) {
         {selected ? <>
           <div className={`loyalty-alert ${slug(selected.status)}`}>
             <strong>{selected.status}</strong>
-            <span>{selected.status === 'Renewal due' ? `Membership ${selected.membershipExpired ? 'has expired; member rates and unused rewards are no longer active.' : `${describeDaysLeft(selected.daysLeft)}. Waiting for the customer to renew.`}`
+            <span>{selected.status === 'Renewal due' ? `Membership ${selected.membershipExpired ? 'has expired; the loyalty discount and unused rewards are no longer active.' : `${describeDaysLeft(selected.daysLeft)}. Waiting for the customer to renew.`}`
               : selected.status === 'Expiring soon' ? `Membership expires on ${formatLoyaltyDate(selected.validUntil)} (${describeDaysLeft(selected.daysLeft)}).`
               : selected.status === 'Renewed' ? `Membership renewed on ${formatLoyaltyDate(selected.periodStart)}. New card started.`
               : selected.status === 'New member' ? `Joined on ${formatLoyaltyDate(selected.memberSince)}.`
@@ -1696,15 +1827,6 @@ function LoyaltyView({ bookings }: { bookings: Booking[] }) {
 
 type SettingsTab = 'Venue' | 'Amenities' | 'Payments' | 'Convenience fee' | 'Booking rules' | 'Notifications';
 
-type PaymentMethod = {
-  id: number;
-  label: string;
-  accountName: string;
-  accountNumber: string;
-  note: string;
-  qrImage?: string;
-};
-
 function SettingsView() {
   const [tab, setTab] = useState<SettingsTab>('Venue');
   const [saved, setSaved] = useState(true);
@@ -1725,7 +1847,7 @@ function SettingsView() {
   const [customSound, setCustomSound] = useState('');
   const [amenities, setAmenities] = useState(['Parking', 'Restroom', 'Lighting', 'Covered Courts', 'Water Station', 'Seating Area', 'Locker Room', 'Showers', 'Pro Shop', 'Equipment Rental', 'Wi-Fi', 'Food & Drinks']);
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethod[]>([
-    { id: 1, label: 'G-cash', accountName: '', accountNumber: '', note: 'Scan the GCash QR code to pay the exact amount, then upload your payment screenshot.', qrImage: DEFAULT_GCASH_QR_IMAGE },
+    { id: 1, label: 'G-cash', accountName: '', accountNumber: '', note: 'Pay the exact amount, then upload proof of the completed transfer.', qrImage: DEFAULT_GCASH_QR_IMAGE },
   ]);
   const [paymentQrError, setPaymentQrError] = useState('');
 
@@ -1913,12 +2035,11 @@ function SettingsView() {
         </section>}
 
         {tab === 'Payments' && <section className="settings-card payment-card">
-          <SettingsCardTitle icon={WalletCards} title="Payment methods" description="Add every way customers can pay you. They pay one checkout for court bookings and open plays alike." />
+          <SettingsCardTitle icon={WalletCards} title="Payment methods" description="After approval, customers pay directly using these details and upload proof. Verify that funds arrived in your account before confirming payment." />
           {paymentMethods.map((method) => <div className="payment-method" key={method.id}>
             <div className="qr-placeholder"><span>{method.label}</span>{method.qrImage ? <img className="settings-payment-qr" src={method.qrImage} alt={`${method.label} payment QR`} /> : <div>QR CODE</div>}<label className="qr-replace-button"><Plus size={13} /> {method.qrImage ? 'Replace QR' : 'Add QR'}<input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => updatePaymentQr(method.id, event.target.files?.[0])} /></label></div>
             <div className="payment-fields">
               <label>Label<input value={method.label} onChange={(event) => updatePayment(method.id, 'label', event.target.value)} /></label>
-              <label>Shown to customers when they pay<input value={method.label} onChange={(event) => updatePayment(method.id, 'label', event.target.value)} /></label>
               <label>Account name<input value={method.accountName} onChange={(event) => updatePayment(method.id, 'accountName', event.target.value)} /></label>
               <label>Account number / handle<input value={method.accountNumber} onChange={(event) => updatePayment(method.id, 'accountNumber', event.target.value)} /></label>
               <label>Note to customer (optional)<textarea value={method.note} onChange={(event) => updatePayment(method.id, 'note', event.target.value)} /></label>
@@ -1991,9 +2112,16 @@ export type OpenPlayPlayer = {
   joinedAt: string;
   status: 'Pending' | 'Confirmed' | 'Rejected';
   paymentMethod: string;
-  paymentProof: string;
+  paymentProof?: string;
   paymentReference?: string;
   expectedPaymentAmount?: number;
+  paymentStatus?: string;
+  paymentAttemptId?: string;
+  approvalStatus?: string;
+  paymentExpiresAt?: string;
+  paymentProofRejectedReason?: string;
+  refundStatus?: string;
+  refundError?: string;
 };
 
 export type OpenPlaySession = {
@@ -2133,6 +2261,7 @@ function OpenPlaysView({ liveOpenPlay, onSetLive }: { liveOpenPlay: OpenPlaySess
       await refreshSessions();
     } catch (error) {
       console.error('Unable to update the open play session.', error);
+      await refreshSessions();
       setLoadError(error instanceof Error ? error.message : 'The open play session could not be updated.');
     } finally {
       setSaving(false);
@@ -2147,8 +2276,15 @@ function OpenPlaysView({ liveOpenPlay, onSetLive }: { liveOpenPlay: OpenPlaySess
     try {
       await updateAdminOpenPlayPlayerStatus(supabase, targetSession, targetPlayer, status);
       await refreshSessions();
+      if (status === 'Rejected' && (
+        targetPlayer.paymentProofRejectedReason
+        || targetPlayer.paymentStatus === 'Paid' && !/paymongo/i.test(targetPlayer.paymentMethod || '')
+      )) {
+        setLoadError(`${targetPlayer.name}'s registration was rejected. Verify whether a direct transfer arrived and arrange any refund manually.`);
+      }
     } catch (error) {
       console.error('Unable to update the open play registration.', error);
+      await refreshSessions();
       setLoadError(error instanceof Error ? error.message : 'The registration could not be updated.');
     } finally {
       setSaving(false);
@@ -2260,7 +2396,7 @@ function OpenPlaysView({ liveOpenPlay, onSetLive }: { liveOpenPlay: OpenPlaySess
     {deletingSession && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setDeletingSession(null); }}>
       <div className="confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="delete-open-play-title">
         <h2 id="delete-open-play-title">Delete this {deletingSession.status.toLowerCase()} session?</h2>
-        <p>This permanently removes the session, its player roster, and submitted payment proofs for everyone. This cannot be undone.</p>
+        <p>This permanently removes the session, its player roster, and any legacy payment proofs for everyone. This cannot be undone.</p>
         <div className="confirm-actions">
           <button className="keep-button" onClick={() => setDeletingSession(null)}>Keep session</button>
           <button className="reject-confirm-button" disabled={saving} onClick={() => { void removeSession(); }}><Trash2 size={14} /> {saving ? 'Deleting…' : 'Delete session'}</button>
@@ -2275,29 +2411,71 @@ function SessionCard({ session, onEdit, onCancel, onDelete, onApprovePlayer, onR
   const [expanded, setExpanded] = useState(session.status === 'Active');
   const [proofPlayer, setProofPlayer] = useState<OpenPlayPlayer | null>(null);
   const [approvalPlayer, setApprovalPlayer] = useState<OpenPlayPlayer | null>(null);
+  const [paymentVerified, setPaymentVerified] = useState(false);
   const players = session.players || [];
   return <div className={`session-card ${expanded ? 'expanded' : ''}`}>
     <div className="session-card-heading"><button className="session-card-top" onClick={() => setExpanded((current) => !current)}><div><strong>{session.title || 'Open Play'}</strong><span className={`active-label ${session.status.toLowerCase()}`}>{session.status.toUpperCase()}</span></div><ChevronDown size={16} className={expanded ? 'rotate' : ''} /></button>{session.status !== 'Active' && <button className="session-delete" onClick={onDelete}><Trash2 size={14} /> Delete</button>}</div>
     {expanded && <>
       <div className="session-meta"><span><MapPin size={13} /> {getVenueName()}</span><span><CalendarDays size={13} /> {session.date}</span><span><Clock3 size={13} /> {session.time}</span><span>♙ {session.skills.join(', ') || 'All levels'}</span><span>♧ {session.joined}/{session.maxPlayers}</span><b>₱{session.pricePerHead}/head</b></div>
       <div className="open-player-list">
-        {players.filter((player) => player.status !== 'Rejected').map((player) => (
+        {players.filter((player) => player.status !== 'Rejected' || player.refundStatus === 'manual_required').map((player) => (
           <div className="player-row" key={player.id}>
             <div className="avatar">{player.name.split(/\s+/).map((part) => part[0]).join('').slice(0, 2).toUpperCase()}</div>
-            <div><strong>{player.name}</strong><small>{player.email} · ₱{player.expectedPaymentAmount ?? session.pricePerHead + 5} · {player.paymentMethod}</small></div>
-            {player.status === 'Confirmed'
-              ? <span className="open-player-confirmed">CONFIRMED</span>
-              : <span className="pending-mini">PAYMENT REVIEW</span>}
+            <div><strong>{player.name}</strong><small>{player.email} · ₱{player.expectedPaymentAmount ?? session.pricePerHead + 5} · {player.paymentMethod || 'Legacy payment'}</small>{player.paymentReference && <small>Payment ref: {player.paymentReference}</small>}{player.refundError && <small role="alert">Refund: {player.refundError}</small>}</div>
+            {player.refundStatus === 'submitting' || player.refundStatus === 'processing'
+              ? <span className="pending-mini">REFUND PROCESSING</span>
+              : player.refundStatus === 'review_required' || player.refundStatus === 'failed'
+                ? <span className="pending-mini">REFUND NEEDS REVIEW</span>
+                : player.refundStatus === 'manual_required'
+                  ? <span className="pending-mini">CHECK DIRECT TRANSFER · MANUAL REFUND</span>
+                : player.status === 'Confirmed'
+                  ? <span className="open-player-confirmed">CONFIRMED</span>
+                  : <span className="pending-mini">{player.paymentStatus === 'AwaitingApproval'
+                    ? 'AWAITING ADMIN REVIEW'
+                    : player.paymentStatus === 'AwaitingPayment'
+                      ? 'APPROVED · PAYMENT DETAILS SENT'
+                      : player.paymentStatus === 'PaymentSubmitted'
+                        ? 'PROOF SUBMITTED · VERIFY TRANSFER'
+                      : player.paymentStatus === 'PaymentExpired'
+                        ? 'PAYMENT WINDOW EXPIRED'
+                        : player.paymentStatus === 'CheckoutPending'
+                          ? 'CHECKOUT STARTED'
+                          : player.paymentStatus === 'Paid'
+                            ? 'PAYMENT VERIFIED'
+                            : 'PAYMENT REVIEW'}</span>}
             {player.paymentProof && <button className="open-player-proof" onClick={() => setProofPlayer(player)}>View proof</button>}
-            {player.status === 'Pending' && <><button className="round-action" aria-label={`Approve ${player.name}`} onClick={() => setApprovalPlayer(player)}><Check size={15} /></button><button className="round-action reject" aria-label={`Reject ${player.name}`} onClick={() => onRejectPlayer(player.id)}><X size={14} /></button></>}
+            {(player.status === 'Pending' || (session.status === 'Cancelled' && player.status !== 'Rejected' && player.paymentStatus === 'Paid'))
+              && player.refundStatus !== 'submitting'
+              && player.refundStatus !== 'processing'
+              && <>
+                {session.status !== 'Cancelled' && player.status === 'Pending'
+                  && (!player.paymentAttemptId || player.paymentStatus === 'AwaitingApproval' || player.paymentStatus === 'PaymentExpired' || player.paymentStatus === 'PaymentSubmitted')
+                  && <button className="round-action" aria-label={player.paymentStatus === 'PaymentSubmitted' ? `Verify payment for ${player.name}` : player.paymentAttemptId ? `Approve payment request for ${player.name}` : `Approve ${player.name}`} onClick={() => { setPaymentVerified(false); setApprovalPlayer(player); }}><Check size={15} /></button>}
+                {(!player.paymentAttemptId || player.paymentStatus !== 'CheckoutPending')
+                  && <button className="round-action reject" aria-label={player.paymentStatus === 'PaymentSubmitted'
+                    ? `Return payment proof for ${player.name}`
+                    : player.paymentStatus === 'Paid' && /paymongo/i.test(player.paymentMethod || '')
+                      ? `Reject and refund ${player.name}`
+                      : player.paymentStatus === 'Paid'
+                        ? `Reject and arrange a manual refund for ${player.name}`
+                        : player.paymentProofRejectedReason
+                          ? `Reject ${player.name} and check for a direct transfer`
+                          : `Reject ${player.name}`} onClick={() => onRejectPlayer(player.id)}><X size={14} /></button>}
+              </>}
           </div>
         ))}
-        {players.filter((player) => player.status !== 'Rejected').length === 0 && <p className="open-player-empty">Be the first to join!</p>}
+        {players.filter((player) => player.status !== 'Rejected' || player.refundStatus === 'manual_required').length === 0 && <p className="open-player-empty">Be the first to join!</p>}
       </div>
       <div className="session-actions"><button onClick={onEdit}><Pencil size={14} /> Edit</button>{session.status !== 'Cancelled' && <button className="cancel-session" onClick={onCancel}>Cancel session</button>}</div>
     </>}
-    {proofPlayer && <div className="modal-backdrop" onClick={(event) => { if (event.target === event.currentTarget) setProofPlayer(null); }}><div className="action-modal proof-modal"><button className="modal-close" onClick={() => setProofPlayer(null)}><X size={17} /></button><h2>Open play payment proof</h2><p>{proofPlayer.name} · {proofPlayer.email}</p><p>Payment reference: {proofPlayer.paymentReference || 'Not provided'}</p><p>Verify the reference and amount in the official payment account; an image cannot prove receipt.</p><div className="proof-preview"><img src={proofPlayer.paymentProof} alt={`Payment proof from ${proofPlayer.name}`} /><span>₱{proofPlayer.expectedPaymentAmount ?? session.pricePerHead + 5} · {proofPlayer.paymentMethod}</span></div><button className="confirm-button" onClick={() => setProofPlayer(null)}>Done</button></div></div>}
-    {approvalPlayer && <div className="modal-backdrop confirm-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setApprovalPlayer(null); }}><div className="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="open-play-payment-confirm-title"><h2 id="open-play-payment-confirm-title">Verify payment before approval</h2><p>Check ₱{approvalPlayer.expectedPaymentAmount ?? session.pricePerHead + 5} and reference {approvalPlayer.paymentReference || '(not provided)'} in the official payment account. Screenshots may be edited.</p><div className="confirm-actions"><button className="keep-button" onClick={() => setApprovalPlayer(null)}>Cancel</button><button className="confirm-button" onClick={() => { onApprovePlayer(approvalPlayer.id); setApprovalPlayer(null); }}>I verified the payment</button></div></div></div>}
+    {proofPlayer?.paymentProof && <div className="modal-backdrop" onClick={(event) => { if (event.target === event.currentTarget) setProofPlayer(null); }}><div className="action-modal proof-modal"><button className="modal-close" onClick={() => setProofPlayer(null)}><X size={17} /></button><h2>Open play payment proof</h2><p>{proofPlayer.name} · {proofPlayer.email}</p><p>Payment method: {proofPlayer.paymentMethod || 'Not provided'}</p><p>Transfer reference: {proofPlayer.paymentReference || 'Not provided'}</p><p>Check that the transfer arrived in the venue account; the screenshot alone does not confirm payment.</p><div className="proof-preview"><img src={proofPlayer.paymentProof} alt={`Payment proof from ${proofPlayer.name}`} /><span>₱{proofPlayer.expectedPaymentAmount ?? session.pricePerHead + 5} · {proofPlayer.paymentMethod}</span></div><button className="confirm-button" onClick={() => setProofPlayer(null)}>Done</button></div></div>}
+    {approvalPlayer && <div className="modal-backdrop confirm-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setApprovalPlayer(null); }}><div className="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="open-play-payment-confirm-title"><h2 id="open-play-payment-confirm-title">{approvalPlayer.paymentStatus === 'PaymentSubmitted' ? 'Verify open play payment?' : approvalPlayer.paymentAttemptId ? 'Approve open play request?' : 'Approve open play player'}</h2><p>{approvalPlayer.paymentStatus === 'PaymentSubmitted'
+      ? 'Check the venue account directly and confirm the exact transfer before marking this registration paid.'
+      : approvalPlayer.paymentAttemptId
+      ? `No payment has been taken yet. Approving reserves a place for 24 hours so the customer can pay ₱${approvalPlayer.expectedPaymentAmount ?? session.pricePerHead + 5} using the venue payment details.`
+      : approvalPlayer.paymentStatus === 'Paid'
+        ? `PayMongo confirmed the exact ₱${approvalPlayer.expectedPaymentAmount ?? session.pricePerHead + 5} GCash payment.`
+        : `Verify the legacy ₱${approvalPlayer.expectedPaymentAmount ?? session.pricePerHead + 5} payment in the official account before approving.`}</p>{approvalPlayer.paymentStatus === 'PaymentSubmitted' && <label className="loyalty-amount-verification"><input type="checkbox" checked={paymentVerified} onChange={(event) => setPaymentVerified(event.target.checked)} /><span>I verified the exact transfer in the venue account.</span></label>}<div className="confirm-actions"><button className="keep-button" onClick={() => setApprovalPlayer(null)}>Cancel</button><button className="confirm-button" disabled={approvalPlayer.paymentStatus === 'PaymentSubmitted' && !paymentVerified} onClick={() => { onApprovePlayer(approvalPlayer.id); setApprovalPlayer(null); }}>{approvalPlayer.paymentStatus === 'PaymentSubmitted' ? 'Verify & confirm registration' : approvalPlayer.paymentAttemptId ? 'Approve & send payment details' : approvalPlayer.paymentStatus === 'Paid' ? 'Approve player' : 'I verified payment'}</button></div></div></div>}
   </div>;
 }
 

@@ -1,4 +1,4 @@
-import { LOYALTY_MEMBER_RATE, LOYALTY_REGULAR_RATE } from './customerLoyalty';
+import { LOYALTY_HOURLY_DISCOUNT, LOYALTY_REGULAR_RATE } from './customerLoyalty';
 
 export type CourtCustomerType = 'Member' | 'Regular';
 
@@ -10,9 +10,7 @@ export type CourtDailySchedule = {
 export type CourtPricingSettings = {
   name: string;
   regularDayRate?: number;
-  memberDayRate?: number;
   regularNightRate?: number;
-  memberNightRate?: number;
   scheduleStart?: string;
   scheduleEnd?: string;
   daySchedules?: Record<string, CourtDailySchedule>;
@@ -20,36 +18,7 @@ export type CourtPricingSettings = {
 
 const DEFAULT_RATES = {
   regularDayRate: LOYALTY_REGULAR_RATE,
-  memberDayRate: LOYALTY_MEMBER_RATE,
   regularNightRate: LOYALTY_REGULAR_RATE,
-  memberNightRate: LOYALTY_MEMBER_RATE,
-};
-
-const COURT_RATE_MIGRATION_KEY = 'match-point-loyalty-rates-v1';
-
-export const migrateLoyaltyCourtRates = () => {
-  try {
-    if (localStorage.getItem(COURT_RATE_MIGRATION_KEY) === 'complete') return;
-    const stored = localStorage.getItem('match-point-courts');
-    if (stored) {
-      const parsed: unknown = JSON.parse(stored);
-      if (!Array.isArray(parsed)) throw new Error('Stored courts are not a list.');
-      const updated = parsed.map((court) => {
-        if (typeof court !== 'object' || court === null || Array.isArray(court)) return court;
-        return {
-          ...court,
-          regularDayRate: LOYALTY_REGULAR_RATE,
-          memberDayRate: LOYALTY_MEMBER_RATE,
-          regularNightRate: LOYALTY_REGULAR_RATE,
-          memberNightRate: LOYALTY_MEMBER_RATE,
-        };
-      });
-      localStorage.setItem('match-point-courts', JSON.stringify(updated));
-    }
-    localStorage.setItem(COURT_RATE_MIGRATION_KEY, 'complete');
-  } catch (error) {
-    console.error('Unable to apply founding loyalty court rates.', error);
-  }
 };
 
 const validRate = (rate: number | undefined, fallback: number) =>
@@ -102,14 +71,12 @@ export const getCourtHourlyRate = (
   customerType: CourtCustomerType,
 ) => {
   const isDayRate = hour >= 6 && hour < 17;
-  if (customerType === 'Member') {
-    return isDayRate
-      ? validRate(court.memberDayRate, DEFAULT_RATES.memberDayRate)
-      : validRate(court.memberNightRate, DEFAULT_RATES.memberNightRate);
-  }
-  return isDayRate
+  const regularRate = isDayRate
     ? validRate(court.regularDayRate, DEFAULT_RATES.regularDayRate)
     : validRate(court.regularNightRate, DEFAULT_RATES.regularNightRate);
+  return customerType === 'Member'
+    ? Math.max(0, regularRate - LOYALTY_HOURLY_DISCOUNT)
+    : regularRate;
 };
 
 export const calculateCourtSubtotal = (

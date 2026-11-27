@@ -1,6 +1,7 @@
 export const DEFAULT_GCASH_QR_IMAGE = '/gcash-qr.jpg';
 
-type PaymentMethodWithQr = {
+export type PaymentMethod = {
+  id: number;
   label: string;
   accountName: string;
   accountNumber: string;
@@ -8,7 +9,7 @@ type PaymentMethodWithQr = {
   qrImage?: string;
 };
 
-export const withDefaultGcashQr = <T extends PaymentMethodWithQr>(methods: T[]): T[] =>
+export const withDefaultGcashQr = <T extends PaymentMethod>(methods: T[]): T[] =>
   methods.map((method) => {
     if (!/g[\s-]?cash/i.test(method.label)) return method;
 

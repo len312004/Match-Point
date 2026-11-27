@@ -4,11 +4,31 @@ The app uses Supabase Auth, Postgres, Storage, and Edge Functions. Apply the mig
 
 1. Link this project to Supabase with `npx supabase link --project-ref <project-ref>`.
 2. Apply all migrations in `migrations/` in order, or run `npx supabase db push`.
-3. Deploy the Edge Functions with `npx supabase functions deploy admin-username-auth` and `npx supabase functions deploy delete-customer-account`.
+3. Deploy `admin-username-auth`, `delete-customer-account`, `create-booking-checkout`, and `create-product-checkout`. Deploy `refund-booking`, `refund-product-payment`, and `paymongo-webhook` only if legacy PayMongo payments still need support.
 
-The shared-data migration creates tables for courts, venue settings, special dates, bookings, booking holds, open plays, loyalty memberships, and payment proof storage. It applies row-level security so customers can only access their own private records; public booking availability omits customer details. Production starts without imported browser-local records. Admin sign-in sets the trusted `app_metadata.role=admin` claim through the server-side admin function; customers cannot set this claim.
+The shared-data migrations create tables for courts, venue settings, special dates, bookings, court and product payment attempts, open plays, loyalty memberships, and legacy payment proof storage. They apply row-level security so customers can only access their own private records; public booking availability omits customer details. Production starts without imported browser-local records. Admin sign-in sets the trusted `app_metadata.role=admin` claim through the server-side admin function; customers cannot set this claim.
 
-Customer image uploads are limited to payment proofs in the private `match-point-payment-proofs` bucket (JPG, PNG, or WebP, up to 2 MB). Customer profile-photo uploads are disabled; existing avatar files are not automatically deleted. Payment screenshots can be edited or AI-generated, so the venue must verify the reference and amount in its official payment account rather than relying on an image detector. Account deletion requires a valid signed-in customer session and removes any older avatar before deleting the Auth user. Booking records remain available to the venue with their customer owner reference cleared.
+Court bookings, open-play registrations, and loyalty memberships use approval-first manual payments. A customer submits a request without being charged. After approval, the customer pays directly using the venue's payment details or QR code and uploads proof within 24 hours. Approval holds booking/open-play capacity for 24 hours; submitted proof keeps that hold while the venue reviews it. The administrator must verify the transfer in the venue account before marking it paid. Returning rejected proof gives the customer another 24-hour window. Rejected unpaid requests need no refund. Payments transferred outside Courtflow cannot be refunded by the app; the venue must arrange those refunds manually. PayMongo checkout and automated refunds are retained only for legacy payments and requests.
+
+The private `match-point-payment-proofs` bucket stores customer-uploaded proof images. The app accepts JPG, PNG, or WebP images up to 2 MB; uploaded screenshots are not treated as confirmation of receipt. Customer profile-photo uploads are disabled; existing avatar files are not automatically deleted. Account deletion requires a valid signed-in customer session and removes any older avatar before deleting the Auth user. Booking records remain available to the venue with their customer owner reference cleared.
+
+## PayMongo payments
+
+The current customer payment flow does not use PayMongo. Apply the migrations and deploy the request functions so customers can submit approval requests; the proof-submission and admin-verification RPCs are installed by the migrations. Keep the PayMongo integration only if the venue still needs to process legacy PayMongo payments and refunds:
+
+1. For legacy PayMongo processing, set `PAYMONGO_SECRET_KEY` to a PayMongo **secret** key and `PAYMONGO_WEBHOOK_SECRET` to the webhook secret generated for that webhook. Keep both server-side; never add them to `VITE_` variables or source control.
+2. Set `BOOKING_ALLOWED_ORIGINS` to the exact local and production origins allowed to call the payment/refund functions.
+3. Deploy `create-booking-checkout`, `refund-booking`, `create-product-checkout`, `refund-product-payment`, and `paymongo-webhook` only if retaining legacy PayMongo processing. New approved requests must use manual venue payment instructions, not PayMongo checkout.
+4. For legacy payments, configure the webhook URL as `https://<project-ref>.supabase.co/functions/v1/paymongo-webhook` and subscribe to `checkout_session.payment.paid` and `refund.updated`.
+5. Before enabling the manual flow, test request submission, approval, capacity holds, proof upload, admin verification, proof return/re-upload, expiry and reapproval for all three products. Confirm that bookings and registrations are not created and memberships are not activated until an administrator verifies the transfer. Separately test legacy PayMongo refunds if those records remain in use.
+
+For example, set secrets from PowerShell after replacing the placeholders with values from the PayMongo and Supabase dashboards:
+
+```powershell
+npx supabase secrets set PAYMONGO_SECRET_KEY="sk_test_REPLACE_ME" PAYMONGO_WEBHOOK_SECRET="whsk_REPLACE_ME" BOOKING_ALLOWED_ORIGINS="http://localhost:5173,https://your-production-domain.example"
+```
+
+For legacy PayMongo test payments, use the PayMongo test dashboard and a test webhook secret. Replace them with live credentials and a separate live-mode webhook secret only when needed; PayMongo recommends separate test and live webhook endpoints. GCash must be enabled for the merchant account. The current manual payment flow does not require PayMongo credentials. Legacy refund outcomes that PayMongo does not confirm are surfaced for administrator review and must be checked in the PayMongo dashboard before retrying.
 
 ## Password recovery and administrator access
 

@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   CalendarDays,
   CalendarPlus,
+  CreditCard,
   LogOut,
   Pencil,
   Save,
@@ -12,7 +13,14 @@ import {
   UserRound,
 } from 'lucide-react';
 import CustomerBookingPage from './CustomerBookingPage';
+import ManualPaymentPanel from './ManualPaymentPanel';
+import type { PaymentMethod } from './paymentMethods';
 import { isSupabaseConfigured, supabaseCustomer as supabase } from './supabaseClient';
+import {
+  loadPublicPaymentMethods,
+  submitCustomerPaymentProof,
+  type CustomerProductPayment,
+} from './supabaseData';
 import { useCustomerSession } from './useCustomerSession';
 import './CustomerAuthPage.css';
 
@@ -34,6 +42,16 @@ type CustomerHistoryEntry = {
   amount: string;
   status: string;
   rejected?: boolean;
+  paymentAttemptId?: string;
+  paymentRequestStatus?: string;
+  refundStatus?: string;
+  productType?: 'booking' | CustomerProductPayment;
+  createdAt?: string;
+  expiresAt?: string;
+  amountCents?: number;
+  paymentMethod?: string;
+  paymentReference?: string;
+  paymentProofRejectedReason?: string;
 };
 
 const isCustomerHistoryEntry = (value: unknown): value is CustomerHistoryEntry =>
@@ -279,29 +297,141 @@ export function CustomerMyBookingsRoute() {
 function CustomerMyBookingsPage({ user }: { user: User }) {
   const [bookings, setBookings] = useState<CustomerHistoryEntry[]>([]);
   const [bookingError, setBookingError] = useState('');
+  const [payingAttemptId, setPayingAttemptId] = useState('');
+  const [selectedPayment, setSelectedPayment] = useState<CustomerHistoryEntry | null>(null);
+  const [paymentMethods, setPaymentMethods] = useState<PaymentMethod[]>([]);
+  const [paymentMethodsError, setPaymentMethodsError] = useState('');
+  const [proofError, setProofError] = useState('');
+  const [proofNotice, setProofNotice] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    if (!supabase) return undefined;
+    void loadPublicPaymentMethods(supabase).then((methods) => {
+      if (active) {
+        setPaymentMethods(methods);
+        setPaymentMethodsError('');
+      }
+    }).catch((loadError: unknown) => {
+      if (active) {
+        console.error('Unable to load venue payment instructions.', loadError);
+        setPaymentMethodsError(loadError instanceof Error ? loadError.message : 'Payment instructions could not be loaded.');
+      }
+    });
+    return () => { active = false; };
+  }, []);
 
   useEffect(() => {
     let active = true;
     const refreshBookingHistory = async () => {
       try {
         if (!supabase) throw new Error('Customer booking history is not configured.');
-        const { data, error } = await supabase.from('bookings')
-          .select('data')
+        const [bookingsResult, bookingAttemptsResult, productAttemptsResult] = await Promise.all([
+          supabase.from('bookings').select('data, created_at')
           .eq('owner_id', user.id)
-          .order('created_at', { ascending: false });
-        if (error) throw error;
-        const entries = (data || []).map((row) => {
+          .order('created_at', { ascending: false }),
+          supabase.from('booking_payment_attempts')
+            .select('id, reference, booking_data, expected_amount_cents, status, expires_at, payment_method, payment_reference, created_at')
+            .eq('owner_id', user.id)
+            .in('status', ['awaiting_approval', 'approved_to_pay', 'payment_submitted', 'pending', 'expired', 'rejected'])
+            .order('created_at', { ascending: false }),
+          supabase.from('customer_payment_attempts')
+            .select('id, reference, product_type, details, expected_amount_cents, status, payment_method, payment_reference, created_at')
+            .eq('owner_id', user.id)
+            .in('status', ['awaiting_approval', 'approved_to_pay', 'payment_submitted', 'pending', 'expired', 'rejected'])
+            .order('created_at', { ascending: false }),
+        ]);
+        if (bookingsResult.error) throw bookingsResult.error;
+        if (bookingAttemptsResult.error) throw bookingAttemptsResult.error;
+        if (productAttemptsResult.error) throw productAttemptsResult.error;
+        const entries = (bookingsResult.data || []).map((row) => {
           if (!isCustomerHistoryEntry(row.data)) throw new Error('A booking record has invalid data.');
           const amount = Number(row.data.amount.replace(/[^\d.-]/g, ''));
           return {
             ...row.data,
+            createdAt: row.created_at,
             amount: Number.isFinite(amount)
               ? `₱${amount.toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
               : row.data.amount,
           };
         });
+        const unpaidBookingRequests = (bookingAttemptsResult.data || []).map((row) => {
+          if (typeof row.booking_data !== 'object' || row.booking_data === null || Array.isArray(row.booking_data)) {
+            throw new Error('A booking request has invalid data.');
+          }
+          const booking = row.booking_data as Record<string, unknown>;
+          const paymentWindowExpired = row.status === 'approved_to_pay'
+            && typeof row.expires_at === 'string'
+            && new Date(row.expires_at).getTime() <= Date.now();
+          return {
+            reference: row.reference,
+            userId: user.id,
+            email: typeof booking.email === 'string' ? booking.email : user.email || '',
+            date: typeof booking.date === 'string' ? booking.date : '',
+            court: typeof booking.court === 'string' ? booking.court : 'Court booking',
+            time: typeof booking.time === 'string' ? booking.time : '',
+            amount: `₱${(row.expected_amount_cents / 100).toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+            amountCents: row.expected_amount_cents,
+            status: row.status,
+            rejected: row.status === 'rejected',
+            refundStatus: typeof booking.refundStatus === 'string' ? booking.refundStatus : undefined,
+            paymentAttemptId: row.id,
+            paymentRequestStatus: paymentWindowExpired ? 'expired' : row.status,
+            productType: 'booking' as const,
+            createdAt: row.created_at,
+            expiresAt: row.expires_at,
+            paymentMethod: row.payment_method || '',
+            paymentReference: row.payment_reference || '',
+            paymentProofRejectedReason: typeof booking.paymentProofRejectedReason === 'string'
+              ? booking.paymentProofRejectedReason
+              : '',
+          };
+        });
+        const productRequests = (productAttemptsResult.data || []).map((row) => {
+          if (typeof row.details !== 'object' || row.details === null || Array.isArray(row.details)) {
+            throw new Error('A payment request has invalid data.');
+          }
+          if (row.product_type !== 'open_play' && row.product_type !== 'loyalty_membership') {
+            throw new Error('A payment request has an unsupported product type.');
+          }
+          const details = row.details as Record<string, unknown>;
+          const snapshot = typeof details.sessionSnapshot === 'object'
+            && details.sessionSnapshot !== null
+            && !Array.isArray(details.sessionSnapshot)
+            ? details.sessionSnapshot as Record<string, unknown>
+            : {};
+          const isOpenPlay = row.product_type === 'open_play';
+          const paymentWindowExpired = row.status === 'approved_to_pay'
+            && typeof details.paymentExpiresAt === 'string'
+            && new Date(details.paymentExpiresAt).getTime() <= Date.now();
+          return {
+            reference: row.reference,
+            userId: user.id,
+            email: typeof details.email === 'string' ? details.email : user.email || '',
+            date: isOpenPlay && typeof details.sessionDate === 'string' ? details.sessionDate : 'Membership request',
+            court: isOpenPlay && typeof snapshot.title === 'string' ? snapshot.title : 'Loyalty membership',
+            time: isOpenPlay && typeof snapshot.time === 'string' ? snapshot.time : '',
+            amount: `₱${(row.expected_amount_cents / 100).toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+            amountCents: row.expected_amount_cents,
+            status: row.status,
+            rejected: row.status === 'rejected',
+            refundStatus: typeof details.refundStatus === 'string' ? details.refundStatus : undefined,
+            paymentAttemptId: row.id,
+            paymentRequestStatus: paymentWindowExpired ? 'expired' : row.status,
+            productType: row.product_type,
+            createdAt: row.created_at,
+            expiresAt: typeof details.paymentExpiresAt === 'string' ? details.paymentExpiresAt : undefined,
+            paymentMethod: row.payment_method || '',
+            paymentReference: row.payment_reference || '',
+            paymentProofRejectedReason: typeof details.paymentProofRejectedReason === 'string'
+              ? details.paymentProofRejectedReason
+              : '',
+          };
+        });
+        const allEntries = [...entries, ...unpaidBookingRequests, ...productRequests]
+          .sort((first, second) => new Date(second.createdAt || 0).getTime() - new Date(first.createdAt || 0).getTime());
         if (!active) return;
-        setBookings(entries);
+        setBookings(allEntries);
         setBookingError('');
       } catch (historyError) {
         console.error('Unable to load shared customer booking history.', historyError);
@@ -315,13 +445,65 @@ function CustomerMyBookingsPage({ user }: { user: User }) {
       active = false;
       window.clearInterval(timer);
     };
-  }, [user.id]);
+  }, [user.email, user.id]);
 
   const statusForBooking = (booking: CustomerHistoryEntry) => {
     if (booking.status === 'Confirmed') return { label: 'Paid · Booked', className: 'paid' };
+    if (booking.paymentRequestStatus === 'awaiting_approval') return { label: 'Awaiting venue approval · no payment taken', className: 'pending' };
+    if (booking.paymentRequestStatus === 'approved_to_pay') {
+      const expiry = booking.expiresAt ? new Date(booking.expiresAt) : null;
+      const deadline = expiry && !Number.isNaN(expiry.getTime())
+        ? ` · submit proof by ${expiry.toLocaleString('en-PH')}`
+        : '';
+      return { label: `Approved · use venue payment details${deadline}`, className: 'pending' };
+    }
+    if (booking.paymentRequestStatus === 'payment_submitted') return { label: 'Proof submitted · awaiting venue verification', className: 'pending' };
+    if (booking.paymentRequestStatus === 'pending') return { label: 'Legacy payment pending · contact venue', className: 'pending' };
+    if (booking.paymentRequestStatus === 'expired') return { label: 'Payment window expired · contact venue', className: 'cancelled' };
+    if (booking.paymentRequestStatus === 'rejected') {
+      return booking.refundStatus === 'manual_required'
+        ? { label: 'Request rejected · contact venue about direct transfer', className: 'cancelled' }
+        : { label: 'Not approved · no payment taken', className: 'cancelled' };
+    }
     if (booking.rejected) return { label: 'Rejected', className: 'cancelled' };
     if (booking.status === 'Cancelled') return { label: 'Cancelled', className: 'cancelled' };
     return { label: 'Pending approval', className: 'pending' };
+  };
+
+  const payForRequest = async (booking: CustomerHistoryEntry) => {
+    if (!supabase || !booking.paymentAttemptId || !booking.productType) return;
+    setPayingAttemptId(booking.paymentAttemptId);
+    setBookingError('');
+    setProofError('');
+    setPaymentMethodsError('');
+    setSelectedPayment(booking);
+    setPayingAttemptId('');
+  };
+
+  const submitProof = async (method: PaymentMethod, reference: string, proof: File) => {
+    if (!supabase || !selectedPayment?.paymentAttemptId || !selectedPayment.productType) return;
+    setPayingAttemptId(selectedPayment.paymentAttemptId);
+    setProofError('');
+    try {
+      await submitCustomerPaymentProof(
+        supabase,
+        selectedPayment.productType,
+        selectedPayment.paymentAttemptId,
+        method.label,
+        reference,
+        proof,
+      );
+      setBookings((current) => current.map((booking) => booking.paymentAttemptId === selectedPayment.paymentAttemptId
+        ? { ...booking, paymentRequestStatus: 'payment_submitted', paymentMethod: method.label, paymentReference: reference }
+        : booking));
+      setSelectedPayment(null);
+      setProofNotice(`Payment proof for ${selectedPayment.reference} was submitted. The venue will confirm after checking its account.`);
+    } catch (submissionError) {
+      console.error('Unable to submit manual payment proof.', submissionError);
+      setProofError(submissionError instanceof Error ? submissionError.message : 'Payment proof could not be submitted.');
+    } finally {
+      setPayingAttemptId('');
+    }
   };
 
   return (
@@ -331,7 +513,7 @@ function CustomerMyBookingsPage({ user }: { user: User }) {
         <div className="customer-account-heading">
           <span><CalendarDays size={17} /> MY BOOKINGS</span>
           <h1>My bookings</h1>
-          <p>View your court schedules, amounts, and booking status.</p>
+          <p>View your requests and court schedules. You only pay after the venue approves a request.</p>
         </div>
         <section className="customer-account-bookings">
           <div className="customer-account-bookings-heading">
@@ -339,9 +521,18 @@ function CustomerMyBookingsPage({ user }: { user: User }) {
             <a className="customer-account-reserve" href="/court/court#booking"><CalendarPlus size={14} /> Reserve a court</a>
           </div>
           {bookingError && <p className="customer-auth-error" role="alert">{bookingError}</p>}
-          {!bookingError && bookings.length === 0 && <p className="customer-account-empty">No bookings found for this account.</p>}
+          {!bookingError && bookings.length === 0 && <p className="customer-account-empty">No bookings or payment requests found for this account.</p>}
+          {proofNotice && <p className="customer-auth-message" role="status">{proofNotice}</p>}
           {bookings.map((booking) => (
-            <BookingHistoryCard key={booking.reference} booking={booking} status={statusForBooking(booking)} />
+            <BookingHistoryCard
+              key={booking.reference}
+              booking={booking}
+              status={statusForBooking(booking)}
+              onPay={booking.paymentRequestStatus === 'approved_to_pay'
+                ? () => { void payForRequest(booking); }
+                : undefined}
+              paying={payingAttemptId === booking.paymentAttemptId}
+            />
           ))}
         </section>
         <div className="customer-account-actions">
@@ -350,6 +541,24 @@ function CustomerMyBookingsPage({ user }: { user: User }) {
           </button>
         </div>
       </section>
+      {selectedPayment && <div className="customer-crop-backdrop" role="presentation" onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !payingAttemptId) setSelectedPayment(null);
+      }}>
+        <section className="customer-delete-dialog manual-payment-dialog" role="dialog" aria-modal="true" aria-labelledby="manual-payment-title">
+          <button type="button" className="customer-profile-edit" onClick={() => setSelectedPayment(null)} disabled={Boolean(payingAttemptId)}>Close</button>
+          <h2 id="manual-payment-title">{selectedPayment.reference} · payment</h2>
+          {paymentMethodsError && <p className="manual-payment-error" role="alert">{paymentMethodsError}</p>}
+          <ManualPaymentPanel
+            methods={paymentMethods}
+            amountCents={selectedPayment.amountCents || 0}
+            expiresAt={selectedPayment.expiresAt}
+            rejectedReason={selectedPayment.paymentProofRejectedReason}
+            submitting={payingAttemptId === selectedPayment.paymentAttemptId}
+            error={proofError}
+            onSubmit={(method, reference, proof) => { void submitProof(method, reference, proof); }}
+          />
+        </section>
+      </div>}
     </main>
   );
 }
@@ -590,9 +799,13 @@ function CustomerAccountPage({ user }: { user: User }) {
 function BookingHistoryCard({
   booking,
   status,
+  onPay,
+  paying,
 }: {
   booking: CustomerHistoryEntry;
   status: { label: string; className: string };
+  onPay?: () => void;
+  paying: boolean;
 }) {
   return (
     <article className="customer-booking-history-card">
@@ -603,6 +816,7 @@ function BookingHistoryCard({
       <div className="customer-booking-history-payment">
         <strong>{booking.amount}</strong>
         <span className={`customer-booking-status ${status.className}`}>{status.label}</span>
+        {onPay && <button type="button" className="customer-account-reserve" onClick={onPay} disabled={paying}>{paying ? 'Opening payment details…' : <><CreditCard size={14} /> Pay / upload proof</>}</button>}
       </div>
     </article>
   );

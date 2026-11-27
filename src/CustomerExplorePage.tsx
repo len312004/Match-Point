@@ -18,7 +18,7 @@ import {
 } from './courtPricing';
 import {
   DEFAULT_LOYALTY_PROGRAM_SETTINGS,
-  LOYALTY_MEMBER_RATE,
+  LOYALTY_HOURLY_DISCOUNT,
   LOYALTY_REGULAR_RATE,
   formatLoyaltyAmount,
 } from './customerLoyalty';
@@ -196,9 +196,10 @@ function CustomerExplorePage() {
                   <h3>{court.name}</h3>
                   <p>{court.environment || 'Indoor'}{court.surface ? ` · ${court.surface}` : ''}</p>
                   <div className="customer-explore-rate-list">
-                    <span><small>Day · Regular / Member</small><strong>₱{court.regularDayRate ?? LOYALTY_REGULAR_RATE} / ₱{court.memberDayRate ?? LOYALTY_MEMBER_RATE}<small> per hour</small></strong></span>
-                    <span><small>Night · Regular / Member</small><strong>₱{court.regularNightRate ?? LOYALTY_REGULAR_RATE} / ₱{court.memberNightRate ?? LOYALTY_MEMBER_RATE}<small> per hour</small></strong></span>
+                    <span><small>Day · 6 AM–5 PM</small><strong>₱{court.regularDayRate ?? LOYALTY_REGULAR_RATE}<small> per hour</small></strong></span>
+                    <span><small>Night · 5 PM–12 MN</small><strong>₱{court.regularNightRate ?? LOYALTY_REGULAR_RATE}<small> per hour</small></strong></span>
                   </div>
+                  <small className="customer-explore-rate-note">Active loyalty members save up to ₱{LOYALTY_HOURLY_DISCOUNT} per booked hour.</small>
                   <a href={`/court/${encodeURIComponent(court.name.toLowerCase())}#booking`}>See availability <ArrowRight size={14} /></a>
                 </div>
               </article>
@@ -216,7 +217,7 @@ function CustomerExplorePage() {
           <div className="customer-explore-loyalty-copy">
             <span className="customer-explore-kicker">FOUNDING MEMBER OFFER</span>
             <h2>Join Match Point Loyalty for ₱{formatLoyaltyAmount(loyaltySettings.membershipFee)}</h2>
-            <p>Valid for {loyaltySettings.membershipMonths} months after approval. Save ₱50 per hour with member rates and earn a stamp for every paid 3-hour court session. Collect 10 stamps for 1 free hour. Offer runs {new Date(`${loyaltySettings.promoStartDate}T12:00:00`).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })} to {new Date(`${loyaltySettings.promoEndDate}T12:00:00`).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}.</p>
+            <p>Valid for {loyaltySettings.membershipMonths} months after approval. Active members save up to ₱{LOYALTY_HOURLY_DISCOUNT} per booked hour and earn a stamp for every paid 3-hour court session. Collect 10 stamps for 1 free hour. Offer runs {new Date(`${loyaltySettings.promoStartDate}T12:00:00`).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })} to {new Date(`${loyaltySettings.promoEndDate}T12:00:00`).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}.</p>
             <a
               href={session ? '/loyalty' : '/customer-login'}
               aria-disabled={sessionLoading}

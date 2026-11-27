@@ -1,0 +1,13 @@
+.payment-return-page { min-height: 100vh; display: grid; place-items: center; padding: 24px; background: #f3f8f4; color: #23332a; }
+.payment-return-card { width: min(440px, 100%); display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 32px 26px; border: 1px solid #e0e9e3; border-radius: 20px; background: #fff; box-shadow: 0 18px 55px rgba(15,35,22,.12); text-align: center; }
+.payment-return-card > img { width: 66px; height: 66px; margin-bottom: 4px; border-radius: 14px; object-fit: cover; }
+.payment-return-card h1 { margin: 0; color: #15241b; font: 700 22px 'Space Grotesk', sans-serif; }
+.payment-return-card p { margin: 0; color: #68766d; font-size: 13px; line-height: 1.55; }
+.payment-return-success { color: #168b4b; }
+.payment-return-waiting { color: #a9791c; }
+.payment-return-alert { color: #b63a41; }
+.payment-return-reference { color: #34463a; font-size: 13px; }
+.payment-return-error { color: #b63a41 !important; }
+.payment-return-check { min-height: 40px; margin-top: 5px; padding: 9px 16px; border-radius: 10px; background: #168b4b; color: #fff; font-size: 12px; font-weight: 700; }
+.payment-return-checked { color: #86928a; font-size: 10px; }
+.payment-return-card a { color: #168b4b; font-size: 12px; font-weight: 700; text-decoration: none; }

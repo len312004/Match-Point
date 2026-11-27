@@ -12,12 +12,9 @@ import {
   Share2,
   ShieldCheck,
   Users,
-  X,
 } from 'lucide-react';
 import BookingCheckout, {
   CustomerBookingHold,
-  CustomerBookingRecord,
-  CustomerPaymentMethod,
 } from './BookingCheckout';
 import {
   findActiveCustomerLoyaltyMember,
@@ -33,7 +30,6 @@ import {
 } from './courtPricing';
 import CustomerLoyaltyNavLink from './CustomerLoyaltyNavLink';
 import CustomerProfileLink from './CustomerProfileLink';
-import { DEFAULT_GCASH_QR_IMAGE, withDefaultGcashQr } from './paymentMethods';
 import {
   findSpecialDateOverride,
   formatLocalDateKey,
@@ -46,7 +42,7 @@ import {
   loadBookingAvailability,
   loadCustomerBookingData,
   releaseCustomerBookingHold,
-  submitCustomerBooking,
+  startCustomerBookingCheckout,
 } from './supabaseData';
 import './CustomerBookingPage.css';
 
@@ -77,14 +73,6 @@ type StoredBooking = {
 };
 
 const CUSTOMER_BOOKING_HOURS = Array.from({ length: 24 }, (_, index) => index);
-const DEFAULT_PAYMENT_METHODS: CustomerPaymentMethod[] = [{
-  id: 1,
-  label: 'G-cash',
-  accountName: '',
-  accountNumber: '',
-  note: 'Scan the GCash QR code to pay the exact amount, then upload your payment screenshot.',
-  qrImage: DEFAULT_GCASH_QR_IMAGE,
-}];
 type CustomerVenueSettings = {
   venueName: string;
   address: string;
@@ -93,7 +81,6 @@ type CustomerVenueSettings = {
   feePlan: 'per3Hours' | 'perBooking';
   feePayer: 'player' | 'venue';
   holdMinutes: number;
-  paymentMethods: CustomerPaymentMethod[];
 };
 
 const DEFAULT_VENUE_SETTINGS: CustomerVenueSettings = {
@@ -104,7 +91,6 @@ const DEFAULT_VENUE_SETTINGS: CustomerVenueSettings = {
   feePlan: 'per3Hours',
   feePayer: 'player',
   holdMinutes: 5,
-  paymentMethods: DEFAULT_PAYMENT_METHODS,
 };
 
 const getCustomerVenueSettings = (settings: Record<string, unknown> = {}): CustomerVenueSettings => ({
@@ -115,9 +101,6 @@ const getCustomerVenueSettings = (settings: Record<string, unknown> = {}): Custo
   feePlan: settings.feePlan === 'perBooking' ? 'perBooking' : 'per3Hours',
   feePayer: settings.feePayer === 'venue' ? 'venue' : 'player',
   holdMinutes: typeof settings.reservationHold === 'number' && settings.reservationHold > 0 ? settings.reservationHold : 5,
-  paymentMethods: Array.isArray(settings.paymentMethods)
-    ? withDefaultGcashQr(settings.paymentMethods as CustomerPaymentMethod[])
-    : DEFAULT_PAYMENT_METHODS,
 });
 
 const formatDate = (date: Date) => date.toLocaleDateString('en-US', {
@@ -186,8 +169,7 @@ function CustomerBookingPage({ user }: { user: User }) {
   const [copied, setCopied] = useState(false);
   const [bookingError, setBookingError] = useState('');
   const [dataLoading, setDataLoading] = useState(true);
-  const [confirmedReference, setConfirmedReference] = useState('');
-  const [holdId] = useState(() => `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  const [holdId, setHoldId] = useState(() => `${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const isLoyaltyMember = Boolean(findActiveCustomerLoyaltyMember(
     user.id,
     profilePhone,
@@ -411,7 +393,6 @@ function CustomerBookingPage({ user }: { user: User }) {
   }, [holdId, selectedDate]);
   const selectSlot = (court: Court, hour: number) => {
     setBookingError('');
-    setConfirmedReference('');
     if (selectedCourt !== court.name) {
       setSelectedCourt(court.name);
       setSelectedHours([hour]);
@@ -450,75 +431,19 @@ function CustomerBookingPage({ user }: { user: User }) {
     }
   };
 
-  const handleBookingComplete = async (booking: CustomerBookingRecord) => {
+  const handleCreateCheckout = async (customer: {
+    name: string;
+    email: string;
+    phone: string;
+    notes: string;
+    expectedAmountCents: number;
+  }) => {
     try {
       if (!supabaseCustomer) throw new Error('Customer booking is not configured. Please contact the venue.');
-      const currentCourt = courts.find((court) => court.name === booking.court);
-      if (!currentCourt || sortedSelectedHours.some((hour) => !isCourtSlotWithinSchedule(currentCourt, selectedDate, hour))) {
-        setSelectedHours([]);
-        setCheckoutOpen(false);
-        setBookingError('Court hours were updated during checkout. Please choose another time.');
-        return false;
-      }
-      const currentCustomerType = findActiveCustomerLoyaltyMember(
-        user.id,
-        profilePhone,
-        user.email || '',
-        loyaltyMembers,
-      ) ? 'Member' : 'Regular';
-      if (booking.customerType !== currentCustomerType) {
-        setBookingError('Your loyalty membership status changed. Please review the updated price and book again.');
-        return false;
-      }
-      const latestSubtotal = calculateCourtSubtotal(currentCourt, sortedSelectedHours, currentCustomerType);
-      const submittedSubtotal = Number(booking.amount.replace(/[^\d.]/g, ''));
-      if (latestSubtotal !== submittedSubtotal) {
-        setSelectedHours([]);
-        setCheckoutOpen(false);
-        setBookingError('Court rates changed during checkout. Please review the updated price and book again.');
-        return false;
-      }
-      const bookingToSave: CustomerBookingRecord = { ...booking, userId: user.id, customerType: currentCustomerType };
-      const newlyClosed = sortedSelectedHours.some((hour) => isSpecialDateSlotClosed(
-        findSpecialDateOverride(formatLocalDateKey(getSlotDate()), specialDateOverrides),
-        hour,
-      ));
-      if (newlyClosed) {
-        setSelectedHours([]);
-        setCheckoutOpen(false);
-        setBookingError('The selected time was closed by the venue. Please choose another time.');
-        return false;
-      }
-      const startHour = sortedSelectedHours[0];
-      const endHour = sortedSelectedHours[sortedSelectedHours.length - 1] + 1;
-      const toDatabaseTime = (hour: number) => hour === 24 ? '24:00' : `${String(hour).padStart(2, '0')}:00`;
-      const saved = await submitCustomerBooking(
-        supabaseCustomer,
-        user.id,
-        holdId,
-        {
-          ...bookingToSave,
-          bookingDate: formatInputDate(selectedDate),
-          startTime: toDatabaseTime(startHour),
-          endTime: toDatabaseTime(endHour),
-        },
-        booking.proofImage,
-      );
-      const savedBooking: StoredBooking = {
-        ...bookingToSave,
-        amount: typeof saved.amount === 'string' ? saved.amount : bookingToSave.amount,
-        customerType: saved.customerType === 'Member' ? 'Member' : 'Regular',
-        status: 'Pending',
-        proofImage: typeof saved.proofImage === 'string' ? saved.proofImage : '',
-      };
-      setBookings((current) => [savedBooking, ...current]);
-      setBookingHolds((current) => current.filter((item) => item.id !== holdId));
-      setConfirmedReference(booking.reference);
-      return true;
+      return await startCustomerBookingCheckout(supabaseCustomer, holdId, customer);
     } catch (error) {
-      console.error('Unable to save the customer booking.', error);
-      setBookingError(error instanceof Error ? error.message : 'Your booking could not be saved. Please try again.');
-      return false;
+      console.error('Unable to start customer booking checkout.', error);
+      throw error;
     }
   };
 
@@ -686,12 +611,11 @@ function CustomerBookingPage({ user }: { user: User }) {
           </div>
           {dataLoading && <p className="customer-inline-error" role="status">Loading court availability…</p>}
           {bookingError && !checkoutOpen && <p className="customer-inline-error" role="alert">{bookingError}</p>}
-          {confirmedReference && <div className="customer-booking-success"><Check size={18} /><span><strong>Request received</strong>Your booking is pending venue confirmation. Reference: {confirmedReference}</span><button aria-label="Dismiss confirmation" onClick={() => setConfirmedReference('')}><X size={15} /></button></div>}
           {selectedHours.length > 0 && (
             <div className="customer-selection-bar">
               <div><strong>{selectedCourt} · {selectedDuration} {selectedDuration === 1 ? 'hour' : 'hours'}</strong><span>{formatDate(getSlotDate())} · {selectedTime}</span></div>
               <strong>₱{selectedSubtotal.toLocaleString('en-PH')}</strong>
-              <button onClick={() => { setBookingError(''); setCheckoutOpen(true); }}>Continue booking <ChevronRight size={16} /></button>
+              <button onClick={() => { setBookingError(''); setHoldId(`${Date.now()}-${Math.random().toString(36).slice(2)}`); setCheckoutOpen(true); }}>Continue booking <ChevronRight size={16} /></button>
             </div>
           )}
         </section>
@@ -702,7 +626,6 @@ function CustomerBookingPage({ user }: { user: User }) {
           initialCustomer={initialCustomer}
           court={selectedCourt}
           date={formatDate(getSlotDate())}
-          referenceDate={getSlotDate()}
           time={selectedTime}
           durationHours={selectedDuration}
           regularSubtotal={selectedRegularSubtotal}
@@ -710,7 +633,6 @@ function CustomerBookingPage({ user }: { user: User }) {
           feePlan={venueSettings.feePlan}
           feePayer={venueSettings.feePayer}
           holdMinutes={venueSettings.holdMinutes}
-          paymentMethods={venueSettings.paymentMethods}
           loyaltyMembers={loyaltyMembers}
           holdId={holdId}
           onHoldChange={handleHoldChange}
@@ -718,7 +640,7 @@ function CustomerBookingPage({ user }: { user: User }) {
             setCheckoutOpen(false);
             setSelectedHours([]);
           }}
-          onComplete={handleBookingComplete}
+          onCreateCheckout={handleCreateCheckout}
         />
       )}
     </div>

@@ -11,31 +11,27 @@ import {
   Share2,
   ShieldCheck,
   Trophy,
-  Upload,
   Users,
   WalletCards,
   X,
 } from 'lucide-react';
-import type { OpenPlayPlayer, OpenPlaySession } from './App';
+import type { OpenPlaySession } from './App';
 import type { CourtPricingSettings } from './courtPricing';
-import type { CustomerPaymentMethod } from './BookingCheckout';
 import CustomerLoyaltyNavLink from './CustomerLoyaltyNavLink';
 import CustomerProfileLink from './CustomerProfileLink';
-import { withDefaultGcashQr } from './paymentMethods';
-import PaymentQrViewer from './PaymentQrViewer';
 import {
   createCustomerOpenPlayHold,
   loadPublicOpenPlaySessions,
   loadPublicVenueData,
   releaseCustomerOpenPlayHold,
-  submitCustomerOpenPlayRegistration,
+  startCustomerProductCheckout,
 } from './supabaseData';
 import { isSupabaseConfigured, supabaseCustomer } from './supabaseClient';
 import { useCustomerSession } from './useCustomerSession';
 import './CustomerOpenPlayPage.css';
 
 type OpenPlayHold = { id: string; sessionId: string; expiresAt: number };
-type JoinStep = 'details' | 'payment' | 'received';
+type JoinStep = 'details' | 'payment';
 
 const PROCESSING_FEE = 5;
 const DEFAULT_COURT_IMAGE = '/court-1.jpg';
@@ -44,7 +40,6 @@ const DEFAULT_PAGE_SETTINGS = {
   address: 'Sitio Lipgutan, Borongan City',
   phone: '09558156693',
   holdMinutes: 5,
-  paymentMethods: [] as CustomerPaymentMethod[],
 };
 
 const formatCurrency = (amount: number) => `₱${amount.toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -54,13 +49,6 @@ const formatSessionDate = (date: string) => {
     ? date
     : parsedDate.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
 };
-const readImage = (file: File) => new Promise<string>((resolve, reject) => {
-  const reader = new FileReader();
-  reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('Payment image could not be read.'));
-  reader.onerror = () => reject(new Error('Payment image could not be read.'));
-  reader.readAsDataURL(file);
-});
-
 function CustomerOpenPlayPage() {
   const { session: customerSession, loading: customerSessionLoading } = useCustomerSession();
   const pathSegments = window.location.pathname.split('/').filter(Boolean);
@@ -72,6 +60,7 @@ function CustomerOpenPlayPage() {
   const [courtImages, setCourtImages] = useState<Record<string, string>>({});
   const [hold, setHold] = useState<OpenPlayHold | null>(null);
   const [loadError, setLoadError] = useState('');
+  const [joinNotice, setJoinNotice] = useState('');
   const [joinStep, setJoinStep] = useState<JoinStep | null>(null);
   const [selectedImage, setSelectedImage] = useState(0);
   const [copied, setCopied] = useState(false);
@@ -79,16 +68,11 @@ function CustomerOpenPlayPage() {
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [notes, setNotes] = useState('');
-  const [paymentReference, setPaymentReference] = useState('');
   const [acceptedPolicy, setAcceptedPolicy] = useState(false);
-  const [proofImage, setProofImage] = useState('');
-  const [proofName, setProofName] = useState('');
-  const [proofAttested, setProofAttested] = useState(false);
-  const [reference, setReference] = useState('');
   const [error, setError] = useState('');
   const [remainingSeconds, setRemainingSeconds] = useState(settings.holdMinutes * 60);
   const [savingJoin, setSavingJoin] = useState(false);
-  const [holdId] = useState(() => `join-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  const [holdId, setHoldId] = useState(() => `join-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 
   const session = sessions.find((item) => item.id.toLowerCase() === sessionId);
   const activePlayers = (session?.players || []).filter((player) => player.status !== 'Rejected');
@@ -101,8 +85,6 @@ function CustomerOpenPlayPage() {
   }));
   const galleryIndex = Math.min(selectedImage, galleryItems.length - 1);
   const currentPhoto = galleryItems[galleryIndex];
-  const paymentMethods = settings.paymentMethods.filter((method) => method.label.trim() || method.accountNumber.trim());
-  const paymentMethod = paymentMethods[0];
   const amountDue = (session?.pricePerHead || 0) + PROCESSING_FEE;
   const timerLabel = `${Math.floor(remainingSeconds / 60)}:${String(remainingSeconds % 60).padStart(2, '0')}`;
   const link = window.location.href;
@@ -119,12 +101,6 @@ function CustomerOpenPlayPage() {
         loadPublicOpenPlaySessions(client),
       ]);
       const venueSettings = venueData.venueSettings;
-      const savedPaymentMethods = Array.isArray(venueSettings.paymentMethods)
-        ? venueSettings.paymentMethods as CustomerPaymentMethod[]
-        : [];
-      const paymentMethods = savedPaymentMethods.length
-        ? withDefaultGcashQr(savedPaymentMethods)
-        : [];
       setSettings({
         venueName: typeof venueSettings.venueName === 'string' && venueSettings.venueName.trim()
           ? venueSettings.venueName.trim()
@@ -136,7 +112,6 @@ function CustomerOpenPlayPage() {
         holdMinutes: typeof venueSettings.reservationHold === 'number' && venueSettings.reservationHold > 0
           ? venueSettings.reservationHold
           : DEFAULT_PAGE_SETTINGS.holdMinutes,
-        paymentMethods,
       });
       setCourtImages(Object.fromEntries(venueData.courts.map((court) => [
         court.name,
@@ -191,11 +166,6 @@ function CustomerOpenPlayPage() {
     return () => window.clearInterval(timer);
   }, [hold, joinStep]);
 
-  useEffect(() => {
-    if (joinStep !== 'payment') return undefined;
-    return () => { void updateHold(null); };
-  }, [joinStep, updateHold]);
-
   const copyLink = async () => {
     try {
       await navigator.clipboard.writeText(link);
@@ -231,38 +201,11 @@ function CustomerOpenPlayPage() {
     void beginPayment();
   };
 
-  const handleProofUpload = async (file?: File) => {
-    setProofImage('');
-    setProofName('');
-    setProofAttested(false);
-    setError('');
-    if (!file) return;
-    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
-      setError('Upload a JPG, PNG, or WebP payment screenshot.');
-      return;
-    }
-    if (file.size > 2 * 1024 * 1024) {
-      setError('Payment screenshots must be 2 MB or smaller.');
-      return;
-    }
-    try {
-      setProofImage(await readImage(file));
-      setProofName(file.name);
-    } catch (uploadError) {
-      console.error('Unable to read open play payment proof.', uploadError);
-      setError('The selected screenshot could not be opened. Please choose another image.');
-    }
-  };
-
   const submitJoin = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!session || !paymentMethod || !proofImage) return;
+    if (!session) return;
     if (!customerSession || !supabaseCustomer) {
       setError('Sign in to your customer account before submitting a registration.');
-      return;
-    }
-    if (!paymentReference.trim() || !proofAttested) {
-      setError('Enter the payment reference and confirm that the proof is an unedited screenshot of a completed payment.');
       return;
     }
     if (remainingSeconds <= 0) {
@@ -271,32 +214,24 @@ function CustomerOpenPlayPage() {
     }
     setSavingJoin(true);
     try {
-      const player: Omit<OpenPlayPlayer, 'paymentProof'> = {
-        id: `PLAYER-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      const request = await startCustomerProductCheckout(
+        supabaseCustomer,
+        'open_play',
+        holdId,
+        {
         name: name.trim(),
         email: email.trim(),
         phone: phone.trim(),
         notes: notes.trim(),
-        paymentReference: paymentReference.trim(),
-        joinedAt: new Date().toISOString(),
-        status: 'Pending',
-        paymentMethod: paymentMethod.label,
-      };
-      const registeredPlayer = await submitCustomerOpenPlayRegistration(
-        supabaseCustomer,
-        customerSession.user.id,
-        holdId,
-        player,
-        proofImage,
+        },
+        Math.round(amountDue * 100),
       );
-      setHold(null);
-      setReference(registeredPlayer.id);
-      void refreshOpenPlays();
-      setJoinStep('received');
-      setError('');
+      await updateHold(null);
+      setJoinStep(null);
+      setJoinNotice(`Request ${request.requestReference} submitted. No payment has been taken; check My Bookings after the venue reviews it.`);
     } catch (saveError) {
-      console.error('Unable to save open play registration.', saveError);
-      setError(saveError instanceof Error ? saveError.message : 'Your registration could not be saved. Please try again.');
+      console.error('Unable to submit open play request.', saveError);
+      setError(saveError instanceof Error ? saveError.message : 'Your request could not be submitted. Please try again.');
     } finally {
       setSavingJoin(false);
     }
@@ -305,10 +240,6 @@ function CustomerOpenPlayPage() {
   const closeJoin = () => {
     void updateHold(null);
     setJoinStep(null);
-    setProofImage('');
-    setProofName('');
-    setPaymentReference('');
-    setProofAttested(false);
     setError('');
   };
 
@@ -419,7 +350,7 @@ function CustomerOpenPlayPage() {
               <div><span><WalletCards size={16} /></span><strong>₱{session.pricePerHead}<small>Per head</small></strong></div>
               <div><span><Users size={16} /></span><strong>{courts.length || 1} {courts.length === 1 ? 'court' : 'courts'}<small>{courts.join(', ') || 'Court'}</small></strong></div>
             </div>
-            <div className="open-play-host-note"><ShieldCheck size={16} /><span><strong>Hosted by {settings.venueName}</strong>Payments are reviewed by the venue before your place is confirmed.</span></div>
+            <div className="open-play-host-note"><ShieldCheck size={16} /><span><strong>Hosted by {settings.venueName}</strong>The host reviews your request before you pay. If approved, you will get a limited payment window.</span></div>
           </section>
 
           <aside className="open-play-join-card">
@@ -428,12 +359,13 @@ function CustomerOpenPlayPage() {
             <p className="open-play-spots">{remainingSpots} {remainingSpots === 1 ? 'spot' : 'spots'} still open</p>
             <div className="open-play-player-list">
               {activePlayers.length
-                ? activePlayers.slice(0, 5).map((player) => <div className="open-play-public-player" key={player.id}><span>{player.name.split(/\s+/).map((part) => part[0]).join('').slice(0, 2).toUpperCase()}</span><strong>{player.name.split(/\s+/)[0]}<small>{player.status === 'Confirmed' ? 'Confirmed' : 'Payment under review'}</small></strong></div>)
+                ? activePlayers.slice(0, 5).map((player) => <div className="open-play-public-player" key={player.id}><span>{player.name.split(/\s+/).map((part) => part[0]).join('').slice(0, 2).toUpperCase()}</span><strong>{player.name.split(/\s+/)[0]}<small>{player.status === 'Confirmed' ? 'Confirmed' : 'Awaiting host approval'}</small></strong></div>)
                 : <p>Be the first to join!</p>}
               {activePlayers.length > 5 && <small className="open-play-more-players">+{activePlayers.length - 5} more players</small>}
             </div>
-            <div className="open-play-price-box"><span>You pay<strong>{formatCurrency(amountDue)}</strong></span><small>₱{session.pricePerHead} per head + ₱{PROCESSING_FEE} processing fee</small></div>
-            <button className="open-play-join-button" disabled={!sessionIsOpen} onClick={() => { setJoinStep('details'); setError(''); }}>{sessionIsOpen ? 'Join open play' : session.status === 'Active' ? 'Session full' : 'Registration closed'}</button>
+            <div className="open-play-price-box"><span>Amount if approved<strong>{formatCurrency(amountDue)}</strong></span><small>₱{session.pricePerHead} per head + ₱{PROCESSING_FEE} processing fee</small></div>
+            <button className="open-play-join-button" disabled={!sessionIsOpen} onClick={() => { setHoldId(`join-${Date.now()}-${Math.random().toString(36).slice(2)}`); setJoinStep('details'); setError(''); setJoinNotice(''); }}>{sessionIsOpen ? 'Join open play' : session.status === 'Active' ? 'Session full' : 'Registration closed'}</button>
+            {joinNotice && <p className="open-play-inline-success" role="status">{joinNotice} <a href="/my-bookings">My Bookings</a></p>}
             {error && !joinStep && <p className="open-play-inline-error">{error}</p>}
             <button className="open-play-copy-link" onClick={copyLink}><Copy size={13} /> {copied ? 'Link copied' : 'Share this open play'}</button>
           </aside>
@@ -453,46 +385,28 @@ function CustomerOpenPlayPage() {
                 <label>Email<input required type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="you@example.com" /></label>
                 <label>Phone<input required type="tel" autoComplete="tel" value={phone} onChange={(event) => setPhone(event.target.value)} placeholder="+63 9xx xxx xxxx" /></label>
                 <label>Notes (optional)<textarea value={notes} onChange={(event) => setNotes(event.target.value)} placeholder="Skill level, partner request, or anything the host should know" /></label>
-                <label className="open-play-policy"><input required type="checkbox" checked={acceptedPolicy} onChange={(event) => setAcceptedPolicy(event.target.checked)} /><span>I agree to the session details and payment review process.</span></label>
+                <label className="open-play-policy"><input required type="checkbox" checked={acceptedPolicy} onChange={(event) => setAcceptedPolicy(event.target.checked)} /><span>I agree to the session details and understand that payment is due only if the host approves my request.</span></label>
                 {error && <p className="open-play-inline-error">{error}</p>}
-                <button className="open-play-join-button" disabled={!paymentMethod}>Continue to payment <ChevronRight size={15} /></button>
-                <small className="open-play-hold-hint">Your spot will be held for {settings.holdMinutes} minutes while you pay.</small>
+                <button className="open-play-join-button">Continue <ChevronRight size={15} /></button>
+                <small className="open-play-hold-hint">No payment is taken until the host approves your request.</small>
               </form>
             )}
 
             {joinStep === 'payment' && (
               <form onSubmit={submitJoin}>
-                <span className="open-play-modal-kicker">PAY TO CONFIRM YOUR SPOT</span>
-                <h2 id="open-play-checkout-title">Complete payment</h2>
+                <span className="open-play-modal-kicker">REQUEST APPROVAL</span>
+                <h2 id="open-play-checkout-title">Submit your request</h2>
                 <div className={`open-play-payment-timer${remainingSeconds < 60 ? ' urgent' : ''}`}><Clock3 size={14} /> Time remaining <strong>{timerLabel}</strong></div>
-                <div className="open-play-pay-amount"><span>Amount to pay</span><strong>{formatCurrency(amountDue)}</strong><small>Includes ₱{PROCESSING_FEE} processing fee</small></div>
-                {paymentMethod ? <div className="open-play-payment-method">
-                  {paymentMethod.qrImage ? <PaymentQrViewer imageClassName="open-play-payment-qr" src={paymentMethod.qrImage} label={paymentMethod.label} /> : <span className="open-play-no-qr">Pay using the account details below. The venue has not uploaded a QR code.</span>}
-                  <strong>{paymentMethod.label}</strong><span>{paymentMethod.accountName}</span>
-                  {paymentMethod.accountNumber && <b>{paymentMethod.accountNumber}</b>}
-                  {paymentMethod.note && <small>{paymentMethod.note}</small>}
-                </div> : <p className="open-play-inline-error">The venue has not configured a payment method. Please contact the organizer.</p>}
-                <ol className="open-play-payment-steps"><li>Pay the exact amount shown.</li><li>Take a screenshot of the payment confirmation.</li><li>The venue will verify your reference and amount in its payment account.</li></ol>
-                <label>Payment reference number<input required maxLength={80} value={paymentReference} onChange={(event) => { setPaymentReference(event.target.value); setProofAttested(false); }} placeholder="Reference from your completed payment" /></label>
-                <p className="open-play-payment-warning">Screenshots can be edited. The venue must verify the reference and amount in its official payment account.</p>
-                <label className={`open-play-proof-upload${proofImage ? ' has-image' : ''}`}>{proofImage ? <img src={proofImage} alt="Payment proof preview" /> : <><Upload size={18} /><span>Upload payment screenshot</span><small>JPG, PNG, or WebP · max 2 MB</small></>}<input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => { void handleProofUpload(event.target.files?.[0]); }} /></label>
-                {proofName && <span className="open-play-proof-name"><Check size={13} /> {proofName}</span>}
-                <label className="open-play-policy"><input required type="checkbox" checked={proofAttested} onChange={(event) => setProofAttested(event.target.checked)} /><span>I confirm this is an unedited screenshot of my completed payment and the reference is accurate.</span></label>
+                <div className="open-play-pay-amount"><span>Amount due if approved</span><strong>{formatCurrency(amountDue)}</strong><small>Includes ₱{PROCESSING_FEE} processing fee</small></div>
+                <div className="open-play-payment-method">
+                  <strong>Manual payment after host approval</strong>
+                  <span>No payment is taken while the host reviews your request. If approved, use the venue payment details in My Bookings, upload proof within 24 hours, and wait for the host to verify the transfer.</span>
+                </div>
                 {error && <p className="open-play-inline-error">{error}</p>}
                 {remainingSeconds <= 0
-                  ? <button type="button" className="open-play-join-button" onClick={closeJoin}>Hold expired — try again</button>
-                  : <button type="submit" className="open-play-join-button" disabled={savingJoin || !paymentMethod || !proofImage || !paymentReference.trim() || !proofAttested}>{savingJoin ? 'Submitting…' : 'Submit payment'}</button>}
+                  ? <button type="button" className="open-play-join-button" onClick={closeJoin}>Request form expired — try again</button>
+                  : <button type="submit" className="open-play-join-button" disabled={savingJoin}>{savingJoin ? 'Submitting request…' : 'Send request for approval'}</button>}
               </form>
-            )}
-
-            {joinStep === 'received' && (
-              <div className="open-play-received">
-                <span><Check size={22} /></span>
-                <h2 id="open-play-checkout-title">Spot request received</h2>
-                <p>Your payment proof is being reviewed. The host will confirm your place shortly.</p>
-                <small>Reference code</small><strong>{reference}</strong>
-                <button className="open-play-join-button" onClick={closeJoin}>Done</button>
-              </div>
             )}
           </section>
         </div>

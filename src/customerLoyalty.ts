@@ -6,9 +6,17 @@ export type CustomerLoyaltyMember = {
   email: string;
   startedAt: string;
   validUntil: string;
-  membershipStatus?: 'PendingReview' | 'Active' | 'Rejected';
+  membershipStatus?: 'PendingReview' | 'ApprovedForPayment' | 'Active' | 'Rejected';
+  paymentAttemptId?: string;
+  approvalStatus?: string;
   paymentMethod?: string;
+  paymentStatus?: string;
+  refundStatus?: string;
   paymentReference?: string;
+  paymentAttemptReference?: string;
+  paymentExpiresAt?: string;
+  paymentProofRejectedReason?: string;
+  refundError?: string;
   proofImage?: string;
   paymentSubmittedAt?: string;
   expectedPaymentAmount?: number;
@@ -19,7 +27,7 @@ export type CustomerLoyaltyMember = {
 export const LOYALTY_MEMBERSHIP_FEE = 499;
 export const LOYALTY_MEMBERSHIP_MONTHS = 3;
 export const LOYALTY_REGULAR_RATE = 350;
-export const LOYALTY_MEMBER_RATE = 300;
+export const LOYALTY_HOURLY_DISCOUNT = 50;
 export const LOYALTY_PROMO_END_DATE = '2026-11-26';
 
 export type LoyaltyProgramSettings = {
@@ -151,7 +159,8 @@ export const findCustomerLoyaltyMember = (
   });
 
   return matchingMembers.find((member) => isActiveCustomerLoyaltyMember(member))
-    || matchingMembers.find((member) => member.membershipStatus === 'PendingReview')
+    || matchingMembers.find((member) =>
+      member.membershipStatus === 'PendingReview' || member.membershipStatus === 'ApprovedForPayment')
     || [...matchingMembers].sort((first, second) =>
       new Date(second.paymentSubmittedAt || second.startedAt).getTime()
       - new Date(first.paymentSubmittedAt || first.startedAt).getTime())[0];

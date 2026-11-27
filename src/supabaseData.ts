@@ -2,6 +2,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import type { OpenPlayPlayer, OpenPlaySession } from './App';
 import type { CourtPricingSettings } from './courtPricing';
 import type { CustomerLoyaltyMember } from './customerLoyalty';
+import type { PaymentMethod } from './paymentMethods';
 import {
   DEFAULT_LOYALTY_PROGRAM_SETTINGS,
   isValidLoyaltyProgramSettings,
@@ -61,6 +62,76 @@ export async function loadPublicVenueData<TCourt extends CourtPricingSettings>(
     activeOpenPlays: (sessionsResult.data || []).length,
     loyaltySettings: loyaltySettings === undefined ? null : loyaltySettings,
   };
+}
+
+export async function submitCustomerPaymentProof(
+  client: SupabaseClient,
+  productType: 'booking' | CustomerProductPayment,
+  attemptId: string,
+  paymentMethod: string,
+  paymentReference: string,
+  proof: File,
+) {
+  if (!['image/jpeg', 'image/png', 'image/webp'].includes(proof.type) || proof.size > 2 * 1024 * 1024) {
+    throw new Error('Choose a JPG, PNG, or WebP payment screenshot no larger than 2 MB.');
+  }
+  const { data: userData, error: userError } = await client.auth.getUser();
+  throwIfError(userError, 'Your signed-in customer account could not be verified');
+  if (!userData.user) throw new Error('Sign in before submitting payment proof.');
+  const extension = proof.type === 'image/png' ? 'png' : proof.type === 'image/webp' ? 'webp' : 'jpg';
+  const proofPath = `${userData.user.id}/${attemptId}/${Date.now()}-${Math.random().toString(36).slice(2)}.${extension}`;
+  const { error: uploadError } = await client.storage.from(PAYMENT_PROOF_BUCKET)
+    .upload(proofPath, proof, { contentType: proof.type, upsert: false });
+  throwIfError(uploadError, 'The payment screenshot could not be uploaded');
+
+  const { error } = productType === 'booking'
+    ? await client.rpc('submit_customer_booking_payment_proof', {
+      p_attempt_id: attemptId,
+      p_payment_method: paymentMethod,
+      p_payment_reference: paymentReference,
+      p_proof_path: proofPath,
+    })
+    : await client.rpc('submit_customer_product_payment_proof', {
+      p_product_type: productType,
+      p_attempt_id: attemptId,
+      p_payment_method: paymentMethod,
+      p_payment_reference: paymentReference,
+      p_proof_path: proofPath,
+    });
+  throwIfError(error, 'The payment proof could not be submitted');
+}
+
+export async function confirmCustomerManualPayment(
+  client: SupabaseClient,
+  productType: 'booking' | CustomerProductPayment,
+  attemptId: string,
+) {
+  const { error } = productType === 'booking'
+    ? await client.rpc('confirm_customer_booking_manual_payment', { p_attempt_id: attemptId })
+    : await client.rpc('confirm_customer_product_manual_payment', {
+      p_product_type: productType,
+      p_attempt_id: attemptId,
+    });
+  throwIfError(error, 'The manual payment could not be confirmed');
+}
+
+export async function rejectCustomerManualPaymentProof(
+  client: SupabaseClient,
+  productType: 'booking' | CustomerProductPayment,
+  attemptId: string,
+  reason?: string,
+) {
+  const { error } = productType === 'booking'
+    ? await client.rpc('reject_customer_booking_payment_proof', {
+      p_attempt_id: attemptId,
+      p_reason: reason || null,
+    })
+    : await client.rpc('reject_customer_product_payment_proof', {
+      p_product_type: productType,
+      p_attempt_id: attemptId,
+      p_reason: reason || null,
+    });
+  throwIfError(error, 'The payment proof could not be returned for correction');
 }
 
 export async function loadBookingAvailability(client: SupabaseClient) {
@@ -152,49 +223,131 @@ export async function releaseCustomerBookingHold(client: SupabaseClient, id: str
   throwIfError(error, 'The court-time hold could not be released');
 }
 
-export async function submitCustomerBooking(
-  client: SupabaseClient,
-  userId: string,
-  holdId: string,
-  booking: JsonRecord,
-  proofDataUrl: string,
-) {
-  const response = await fetch(proofDataUrl);
-  if (!response.ok) throw new Error('The payment screenshot could not be prepared for upload.');
-  const proofBlob = await response.blob();
-  const extension = proofBlob.type === 'image/png' ? 'png' : proofBlob.type === 'image/webp' ? 'webp' : 'jpg';
-  const proofPath = `${userId}/bookings/${String(booking.reference)}.${extension}`;
-  const { error: uploadError } = await client.storage
-    .from(PAYMENT_PROOF_BUCKET)
-    .upload(proofPath, proofBlob, { contentType: proofBlob.type, upsert: false });
-  throwIfError(uploadError, 'Payment proof upload failed');
-
-  const bookingData = { ...booking };
-  delete bookingData.proofImage;
-  const { data, error } = await client.rpc('create_customer_booking', {
-    p_booking: bookingData,
-    p_hold_id: holdId,
-    p_proof_path: proofPath,
-  });
-  if (error) {
-    const { error: cleanupError } = await client.storage.from(PAYMENT_PROOF_BUCKET).remove([proofPath]);
-    if (cleanupError) console.error('Unable to remove an unclaimed payment proof.', cleanupError);
-    throw new Error(`The booking could not be saved: ${error.message}`);
+const throwFunctionError = async (error: Error): Promise<never> => {
+  const context = (error as Error & { context?: unknown }).context;
+  if (context instanceof Response) {
+    const body: unknown = await context.clone().json().catch(() => null);
+    if (isRecord(body) && typeof body.error === 'string') throw new Error(body.error);
   }
-  if (!isRecord(data)) throw new Error('The booking was saved but the server returned an invalid response.');
-  return data;
+  throw new Error(error.message);
+};
+
+export async function startCustomerBookingCheckout(
+  client: SupabaseClient,
+  holdId: string,
+  customer: { name: string; email: string; phone: string; notes: string; expectedAmountCents: number },
+) {
+  const { data, error } = await client.functions.invoke('create-booking-checkout', {
+    body: { holdId, customer },
+  });
+  if (error) await throwFunctionError(error);
+  if (!isRecord(data) || typeof data.requestReference !== 'string' || typeof data.attemptId !== 'string') {
+    throw new Error('Booking request submission returned an invalid response.');
+  }
+  return {
+    attemptId: data.attemptId,
+    requestReference: data.requestReference,
+    expectedAmountCents: typeof data.expectedAmountCents === 'number' ? data.expectedAmountCents : 0,
+  };
+}
+
+export type CustomerProductPayment = 'open_play' | 'loyalty_membership';
+
+export async function startCustomerProductCheckout(
+  client: SupabaseClient,
+  productType: CustomerProductPayment,
+  holdId: string | null,
+  details: { name: string; email: string; phone: string; notes?: string },
+  expectedAmountCents: number,
+) {
+  const { data, error } = await client.functions.invoke('create-product-checkout', {
+    body: { productType, holdId, details, expectedAmountCents },
+  });
+  if (error) await throwFunctionError(error);
+  if (!isRecord(data) || typeof data.requestReference !== 'string' || typeof data.attemptId !== 'string') {
+    throw new Error('Payment request submission returned an invalid response.');
+  }
+  return {
+    attemptId: data.attemptId,
+    requestReference: data.requestReference,
+    expectedAmountCents: typeof data.expectedAmountCents === 'number' ? data.expectedAmountCents : 0,
+  };
+}
+
+export async function reviewCustomerBookingRequest(
+  client: SupabaseClient,
+  attemptId: string,
+  approve: boolean,
+) {
+  const { error } = await client.rpc(
+    approve ? 'approve_customer_booking_payment_request' : 'reject_customer_booking_payment_request',
+    { p_attempt_id: attemptId },
+  );
+  throwIfError(error, approve ? 'The booking could not be approved for payment' : 'The booking request could not be rejected');
+}
+
+export async function reviewCustomerProductRequest(
+  client: SupabaseClient,
+  productType: CustomerProductPayment,
+  attemptId: string,
+  approve: boolean,
+) {
+  const { error } = await client.rpc(
+    approve ? 'approve_customer_product_payment_request' : 'reject_customer_product_payment_request',
+    { p_product_type: productType, p_attempt_id: attemptId },
+  );
+  throwIfError(error, approve ? 'The request could not be approved for payment' : 'The request could not be rejected');
+}
+export async function requestCustomerProductRefund(
+  client: SupabaseClient,
+  productType: CustomerProductPayment,
+  targetReference: string,
+) {
+  const { data, error } = await client.functions.invoke('refund-product-payment', {
+    body: { productType, targetReference },
+  });
+  if (error) await throwFunctionError(error);
+  if (!isRecord(data) || typeof data.refundStatus !== 'string') {
+    throw new Error('The refund service returned an invalid response.');
+  }
+  return {
+    refundStatus: data.refundStatus,
+    message: typeof data.message === 'string' ? data.message : '',
+  };
+}
+
+export async function rejectBookingWithRefund(client: SupabaseClient, reference: string) {
+  const { data, error } = await client.functions.invoke('refund-booking', {
+    body: { reference },
+  });
+  if (error) await throwFunctionError(error);
+  if (!isRecord(data) || typeof data.refundStatus !== 'string') {
+    throw new Error('The refund service returned an invalid response.');
+  }
+  const result = {
+    refundStatus: data.refundStatus,
+    message: typeof data.message === 'string' ? data.message : '',
+  };
+  if (data.bookingStatus === 'Pending') return { ...result, bookingStatus: 'Pending' as const };
+  if (data.bookingStatus === 'Cancelled') return { ...result, bookingStatus: 'Cancelled' as const };
+  throw new Error('The refund service returned an invalid booking status.');
 }
 
 export async function loadAdminBookings(client: SupabaseClient) {
-  const [bookingsResult, notesResult] = await Promise.all([
+  const [bookingsResult, notesResult, attemptsResult] = await Promise.all([
     client.from('bookings').select('reference, status, data, created_at').order('created_at', { ascending: false }),
     client.from('booking_admin_notes').select('reference, note'),
+    client.from('booking_payment_attempts')
+      .select('id, reference, booking_data, expected_amount_cents, status, expires_at, payment_method, payment_reference, proof_path, created_at')
+      .in('status', ['awaiting_approval', 'approved_to_pay', 'payment_submitted', 'pending', 'expired', 'rejected'])
+      .order('created_at', { ascending: false }),
   ]);
   throwIfError(bookingsResult.error, 'Bookings could not be loaded');
   throwIfError(notesResult.error, 'Booking remarks could not be loaded');
+  throwIfError(attemptsResult.error, 'Unpaid booking requests could not be loaded');
   const notesByReference = new Map((notesResult.data || []).map((row) => [row.reference, row.note]));
 
-  return Promise.all((bookingsResult.data || []).map(async (row) => {
+  const bookings = await Promise.all((bookingsResult.data || []).map(async (row) => {
     const record = isRecord(row.data) ? { ...row.data } : {};
     record.status = row.status;
     record.createdAt = row.created_at;
@@ -210,6 +363,45 @@ export async function loadAdminBookings(client: SupabaseClient) {
     }
     return record;
   }));
+  const requests = await Promise.all((attemptsResult.data || []).map(async (row) => {
+    if (!isRecord(row.booking_data)) throw new Error('A booking request has invalid stored data.');
+    const request = { ...row.booking_data };
+    const approvalWindowExpired = row.status === 'approved_to_pay'
+      && typeof row.expires_at === 'string'
+      && new Date(row.expires_at).getTime() <= Date.now();
+    if (row.proof_path) {
+      const { data: proof, error: proofError } = await client.storage
+        .from(PAYMENT_PROOF_BUCKET)
+        .createSignedUrl(row.proof_path, 3600);
+      throwIfError(proofError, 'A booking payment proof could not be opened');
+      if (!proof) throw new Error('A booking payment proof could not be opened.');
+      request.proofImage = proof.signedUrl;
+    }
+    request.reference = row.reference;
+    request.paymentAttemptId = row.id;
+    request.approvalStatus = row.status;
+    request.expectedPaymentAmount = row.expected_amount_cents / 100;
+    request.paymentExpiresAt = row.expires_at;
+    request.paymentMethod = row.payment_method || '';
+    request.paymentReference = row.payment_reference || '';
+    request.createdAt = row.created_at;
+    request.status = row.status === 'rejected' ? 'Cancelled' : 'Pending';
+    request.paymentStatus = row.status === 'awaiting_approval'
+      ? 'AwaitingApproval'
+      : row.status === 'payment_submitted'
+        ? 'PaymentSubmitted'
+      : row.status === 'approved_to_pay' && approvalWindowExpired
+        ? 'PaymentExpired'
+        : row.status === 'approved_to_pay'
+        ? 'AwaitingPayment'
+        : row.status === 'expired'
+          ? 'PaymentExpired'
+          : row.status === 'rejected'
+            ? 'NotPaid'
+            : 'PaymentPending';
+    return request;
+  }));
+  return [...bookings, ...requests];
 }
 
 export async function updateAdminBooking(
@@ -299,6 +491,21 @@ export async function loadAdminVenueSettings(client: SupabaseClient) {
   return isRecord(data?.data) ? data.data : {};
 }
 
+export async function loadPublicPaymentMethods(client: SupabaseClient): Promise<PaymentMethod[]> {
+  const { data, error } = await client.from('venue_settings').select('data').eq('id', 'main').maybeSingle();
+  throwIfError(error, 'Venue payment instructions could not be loaded');
+  if (!isRecord(data?.data) || !Array.isArray(data.data.paymentMethods)) return [];
+  return data.data.paymentMethods.filter((method): method is PaymentMethod =>
+    isRecord(method)
+    && typeof method.id === 'number'
+    && typeof method.label === 'string'
+    && typeof method.accountName === 'string'
+    && typeof method.accountNumber === 'string'
+    && typeof method.note === 'string'
+    && (method.qrImage === undefined || typeof method.qrImage === 'string'),
+  );
+}
+
 export async function saveAdminVenueSettings(client: SupabaseClient, settings: JsonRecord) {
   const values = { ...settings };
   if (typeof values.venueProfileImage === 'string') {
@@ -347,13 +554,15 @@ export async function saveAdminSpecialDates(client: SupabaseClient, overrides: S
 }
 
 export async function loadPublicOpenPlaySessions(client: SupabaseClient) {
-  const [sessionsResult, playersResult] = await Promise.all([
+  const [sessionsResult, playersResult, holdsResult] = await Promise.all([
     client.from('open_play_sessions').select('id, status, data')
       .eq('status', 'Active').order('session_date'),
     client.from('open_play_public_players').select('session_id, id, name, status'),
+    client.rpc('get_public_open_play_hold_counts'),
   ]);
   throwIfError(sessionsResult.error, 'Open play sessions could not be loaded');
   throwIfError(playersResult.error, 'Open play availability could not be loaded');
+  throwIfError(holdsResult.error, 'Open play holds could not be loaded');
 
   const playersBySession = new Map<string, OpenPlayPlayer[]>();
   for (const row of playersResult.data || []) {
@@ -371,6 +580,10 @@ export async function loadPublicOpenPlaySessions(client: SupabaseClient) {
     });
     playersBySession.set(row.session_id, players);
   }
+  const holdsBySession = new Map<string, number>();
+  for (const hold of (holdsResult.data || []) as { session_id: string; held_count: number }[]) {
+    holdsBySession.set(hold.session_id, Number(hold.held_count));
+  }
 
   return (sessionsResult.data || []).map((row) => {
     if (!isRecord(row.data)) throw new Error('An open play session has invalid stored data.');
@@ -379,19 +592,25 @@ export async function loadPublicOpenPlaySessions(client: SupabaseClient) {
       ...row.data,
       id: row.id,
       status: row.status,
-      joined: players.length,
+      joined: players.length + (holdsBySession.get(row.id) || 0),
       players,
     } as OpenPlaySession;
   });
 }
 
 export async function loadAdminOpenPlaySessions(client: SupabaseClient) {
-  const [sessionsResult, playersResult] = await Promise.all([
+  const [sessionsResult, playersResult, attemptsResult] = await Promise.all([
     client.from('open_play_sessions').select('id, status, data').order('session_date', { ascending: false }),
     client.from('open_play_players').select('id, session_id, status, data').order('created_at'),
+    client.from('customer_payment_attempts')
+      .select('id, details, expected_amount_cents, status, reference, payment_method, payment_reference, proof_path, created_at')
+      .eq('product_type', 'open_play')
+      .in('status', ['awaiting_approval', 'approved_to_pay', 'payment_submitted', 'pending', 'expired', 'rejected'])
+      .order('created_at'),
   ]);
   throwIfError(sessionsResult.error, 'Open play sessions could not be loaded');
   throwIfError(playersResult.error, 'Open play registrations could not be loaded');
+  throwIfError(attemptsResult.error, 'Open play requests could not be loaded');
 
   const playersBySession = new Map<string, OpenPlayPlayer[]>();
   for (const row of playersResult.data || []) {
@@ -413,14 +632,79 @@ export async function loadAdminOpenPlaySessions(client: SupabaseClient) {
     playersBySession.set(row.session_id, players);
   }
 
+  for (const row of attemptsResult.data || []) {
+    if (!isRecord(row.details)
+      || typeof row.details.sessionId !== 'string'
+      || typeof row.details.name !== 'string'
+      || typeof row.details.email !== 'string'
+      || typeof row.details.phone !== 'string') {
+      throw new Error('An open play request has invalid stored data.');
+    }
+    const details = row.details;
+    const paymentWindowExpired = row.status === 'approved_to_pay'
+      && typeof details.paymentExpiresAt === 'string'
+      && new Date(details.paymentExpiresAt).getTime() <= Date.now();
+    let paymentProof = '';
+    if (row.proof_path) {
+      const { data: proof, error: proofError } = await client.storage.from(PAYMENT_PROOF_BUCKET)
+        .createSignedUrl(row.proof_path, 3600);
+      throwIfError(proofError, 'An open-play payment proof could not be opened');
+      if (!proof) throw new Error('An open-play payment proof could not be opened.');
+      paymentProof = proof.signedUrl;
+    }
+    const player: OpenPlayPlayer = {
+      id: row.id,
+      name: details.name,
+      email: details.email,
+      phone: details.phone,
+      notes: typeof details.notes === 'string' ? details.notes : '',
+      joinedAt: row.created_at,
+      paymentMethod: row.payment_method || '',
+      paymentReference: row.payment_reference || '',
+      paymentProof,
+      paymentAttemptId: row.id,
+      paymentAttemptReference: row.reference,
+      expectedPaymentAmount: row.expected_amount_cents / 100,
+      paymentExpiresAt: typeof details.paymentExpiresAt === 'string' ? details.paymentExpiresAt : undefined,
+      paymentProofRejectedReason: typeof details.paymentProofRejectedReason === 'string'
+        ? details.paymentProofRejectedReason
+        : '',
+      refundStatus: typeof details.refundStatus === 'string' ? details.refundStatus : '',
+      paymentStatus: row.status === 'awaiting_approval'
+        ? 'AwaitingApproval'
+        : row.status === 'payment_submitted'
+          ? 'PaymentSubmitted'
+        : row.status === 'approved_to_pay' && paymentWindowExpired
+          ? 'PaymentExpired'
+          : row.status === 'approved_to_pay'
+          ? 'AwaitingPayment'
+          : row.status === 'expired'
+            ? 'PaymentExpired'
+            : row.status === 'rejected'
+              ? 'NotPaid'
+              : 'PaymentPending',
+      status: row.status === 'rejected' ? 'Rejected' : 'Pending',
+    } as OpenPlayPlayer;
+    const players = playersBySession.get(row.details.sessionId) || [];
+    players.push(player);
+    playersBySession.set(row.details.sessionId, players);
+  }
+
   return (sessionsResult.data || []).map((row) => {
     if (!isRecord(row.data)) throw new Error('An open play session has invalid stored data.');
     const players = playersBySession.get(row.id) || [];
+    const joined = players.filter((player) =>
+      !player.paymentAttemptId && player.status !== 'Rejected'
+      || player.paymentAttemptId && (
+        player.paymentStatus === 'AwaitingPayment' || player.paymentStatus === 'CheckoutPending'
+        || player.paymentStatus === 'PaymentSubmitted'
+      ),
+    ).length;
     return {
       ...row.data,
       id: row.id,
       status: row.status,
-      joined: players.filter((player) => player.status !== 'Rejected').length,
+      joined,
       players,
     } as OpenPlaySession;
   });
@@ -439,7 +723,9 @@ export async function updateAdminOpenPlaySessionStatus(
   status: OpenPlaySession['status'],
 ) {
   const { players = [], ...data } = session;
-  void players;
+  if (status === 'Cancelled' && players.some((player) => player.paymentStatus === 'PaymentSubmitted')) {
+    throw new Error('Review or return submitted manual payment proofs before cancelling this session.');
+  }
   if (status !== 'Active') {
     const { error: holdsError } = await client.from('open_play_holds').delete().eq('session_id', session.id);
     throwIfError(holdsError, 'Active customer holds could not be released');
@@ -448,6 +734,34 @@ export async function updateAdminOpenPlaySessionStatus(
     .update({ status, data: { ...data, status } })
     .eq('id', session.id);
   throwIfError(error, 'The open play session could not be updated');
+  if (status === 'Cancelled') {
+    const refundErrors: string[] = [];
+    for (const player of players) {
+      if (player.status === 'Rejected') continue;
+      if (player.paymentAttemptId && player.paymentStatus === 'CheckoutPending') continue;
+      if (player.paymentStatus !== 'Paid') {
+        await updateAdminOpenPlayPlayerStatus(client, session, player, 'Rejected');
+        if (!player.paymentAttemptId) refundErrors.push(`${player.name}: legacy payment may need a manual refund`);
+        continue;
+      }
+      if (!/paymongo/i.test(player.paymentMethod || '')) {
+        await updateAdminOpenPlayPlayerStatus(client, session, player, 'Rejected');
+        refundErrors.push(`${player.name}: manually refund the transfer outside Courtflow`);
+        continue;
+      }
+      try {
+        const result = await requestCustomerProductRefund(client, 'open_play', player.id);
+        if (['failed', 'review_required', 'manual_required'].includes(result.refundStatus)) {
+          refundErrors.push(`${player.name}: ${result.message || result.refundStatus}`);
+        }
+      } catch (refundError) {
+        refundErrors.push(`${player.name}: ${refundError instanceof Error ? refundError.message : 'refund request failed'}`);
+      }
+    }
+    if (refundErrors.length) {
+      throw new Error(`The session was cancelled, but some refunds need attention: ${refundErrors.join('; ')}`);
+    }
+  }
 }
 
 export async function updateAdminOpenPlayPlayerStatus(
@@ -456,13 +770,40 @@ export async function updateAdminOpenPlayPlayerStatus(
   player: OpenPlayPlayer,
   status: OpenPlayPlayer['status'],
 ) {
+  if (player.paymentAttemptId) {
+    if (player.paymentStatus === 'PaymentSubmitted') {
+      if (status === 'Confirmed') {
+        await confirmCustomerManualPayment(client, 'open_play', player.paymentAttemptId);
+      } else {
+        await rejectCustomerManualPaymentProof(client, 'open_play', player.paymentAttemptId);
+      }
+      return player;
+    }
+    if (player.paymentStatus === 'CheckoutPending') {
+      throw new Error('This customer has already started checkout. Wait for payment confirmation before changing the request.');
+    }
+    await reviewCustomerProductRequest(client, 'open_play', player.paymentAttemptId, status === 'Confirmed');
+    return player;
+  }
+  if (status === 'Rejected' && player.paymentStatus === 'Paid' && /paymongo/i.test(player.paymentMethod || '')) {
+    const result = await requestCustomerProductRefund(client, 'open_play', player.id);
+    if (['failed', 'review_required', 'manual_required'].includes(result.refundStatus)) {
+      throw new Error(result.message || 'The refund needs administrator attention.');
+    }
+    return { ...player, refundStatus: result.refundStatus };
+  }
   const { data: current, error: readError } = await client.from('open_play_players')
     .select('data').eq('id', player.id).eq('session_id', session.id).single();
   throwIfError(readError, 'The open play registration could not be loaded');
   if (!isRecord(current?.data)) throw new Error('The open play registration has invalid stored data.');
   const updatedPlayer = { ...player, status };
+  const updatedData = {
+    ...current.data,
+    status,
+    ...(status === 'Rejected' && { refundStatus: 'manual_required' }),
+  };
   const { error } = await client.from('open_play_players')
-    .update({ status, data: { ...current.data, status } })
+    .update({ status, data: updatedData })
     .eq('id', player.id)
     .eq('session_id', session.id);
   throwIfError(error, 'The open play registration could not be updated');
@@ -482,9 +823,39 @@ export async function updateAdminOpenPlayPlayerStatus(
 }
 
 export async function deleteAdminOpenPlaySession(client: SupabaseClient, sessionId: string) {
+  const { data: pendingCheckouts, error: checkoutError } = await client.from('customer_payment_attempts')
+    .select('id')
+    .eq('product_type', 'open_play')
+    .eq('status', 'pending')
+    .eq('details->>sessionId', sessionId);
+  throwIfError(checkoutError, 'Open play checkout status could not be checked');
+  if ((pendingCheckouts || []).length) {
+    throw new Error('Wait for the open-play checkout to finish before deleting this session.');
+  }
+  const { data: unpaidRequests, error: requestsError } = await client.from('customer_payment_attempts')
+    .select('id')
+    .eq('product_type', 'open_play')
+    .in('status', ['awaiting_approval', 'approved_to_pay', 'expired'])
+    .eq('details->>sessionId', sessionId);
+  throwIfError(requestsError, 'Open play requests could not be loaded');
+  for (const request of unpaidRequests || []) {
+    await reviewCustomerProductRequest(client, 'open_play', request.id, false);
+  }
   const { data: players, error: readError } = await client.from('open_play_players')
-    .select('data').eq('session_id', sessionId);
+    .select('id, data').eq('session_id', sessionId);
   throwIfError(readError, 'Open play payment proofs could not be loaded');
+  const playerIds = (players || []).map((row) => row.id);
+  if (playerIds.length) {
+    const { data: paymentRows, error: paymentsError } = await client.from('customer_payment_attempts')
+      .select('refund_status')
+      .eq('product_type', 'open_play')
+      .in('target_reference', playerIds)
+      .in('refund_status', ['submitting', 'processing', 'failed', 'review_required']);
+    throwIfError(paymentsError, 'Open play refund status could not be checked');
+    if ((paymentRows || []).length) {
+      throw new Error('Wait for pending refunds to finish before deleting this open play session.');
+    }
+  }
   const paths = (players || []).flatMap((row) => {
     if (!isRecord(row.data) || typeof row.data.paymentProof !== 'string') return [];
     const path = row.data.paymentProof;
@@ -516,35 +887,6 @@ export async function releaseCustomerOpenPlayHold(client: SupabaseClient, holdId
   throwIfError(error, 'The open play place hold could not be released');
 }
 
-export async function submitCustomerOpenPlayRegistration(
-  client: SupabaseClient,
-  userId: string,
-  holdId: string,
-  player: Omit<OpenPlayPlayer, 'paymentProof'>,
-  proofDataUrl: string,
-) {
-  const response = await fetch(proofDataUrl);
-  if (!response.ok) throw new Error('The payment screenshot could not be prepared for upload.');
-  const blob = await response.blob();
-  const extension = blob.type === 'image/png' ? 'png' : blob.type === 'image/webp' ? 'webp' : 'jpg';
-  const proofPath = `${userId}/open-plays/${player.id}.${extension}`;
-  const { error: uploadError } = await client.storage.from(PAYMENT_PROOF_BUCKET)
-    .upload(proofPath, blob, { contentType: blob.type, upsert: false });
-  throwIfError(uploadError, 'Open play payment proof upload failed');
-  const { data, error } = await client.rpc('submit_open_play_registration', {
-    p_player: player,
-    p_hold_id: holdId,
-    p_proof_path: proofPath,
-  });
-  if (error) {
-    const { error: cleanupError } = await client.storage.from(PAYMENT_PROOF_BUCKET).remove([proofPath]);
-    if (cleanupError) console.error('Unable to remove an unclaimed open play payment proof.', cleanupError);
-    throw new Error(`Open play registration could not be saved: ${error.message}`);
-  }
-  if (!isRecord(data)) throw new Error('The registration was saved but the server returned invalid data.');
-  return data as OpenPlayPlayer;
-}
-
 const signMembershipProofs = async (
   client: SupabaseClient,
   rows: Array<{ data: unknown }>,
@@ -562,38 +904,130 @@ const signMembershipProofs = async (
 }));
 
 export async function loadCustomerLoyaltyData(client: SupabaseClient, userId: string) {
-  const [membersResult, bookingsResult, settingsResult, venueResult] = await Promise.all([
+  const [membersResult, bookingsResult, settingsResult, attemptsResult] = await Promise.all([
     client.from('loyalty_memberships').select('data').eq('owner_id', userId).order('created_at', { ascending: false }),
     client.from('bookings').select('data').eq('owner_id', userId).order('created_at', { ascending: false }),
     client.from('loyalty_program_settings').select('data').eq('id', 'main').maybeSingle(),
-    client.from('venue_settings').select('data').eq('id', 'main').maybeSingle(),
+    client.from('customer_payment_attempts')
+      .select('id, reference, details, expected_amount_cents, status, payment_method, payment_reference, proof_path, created_at')
+      .eq('owner_id', userId)
+      .eq('product_type', 'loyalty_membership')
+      .in('status', ['awaiting_approval', 'approved_to_pay', 'payment_submitted', 'pending', 'expired', 'rejected'])
+      .order('created_at', { ascending: false }),
   ]);
   throwIfError(membersResult.error, 'Your loyalty memberships could not be loaded');
   throwIfError(bookingsResult.error, 'Your bookings could not be loaded for loyalty rewards');
   throwIfError(settingsResult.error, 'Loyalty offer settings could not be loaded');
-  throwIfError(venueResult.error, 'Venue payment settings could not be loaded');
+  throwIfError(attemptsResult.error, 'Your membership requests could not be loaded');
 
   const settings = settingsResult.data?.data;
   if (settings !== undefined && !isLoyaltyProgramSettings(settings)) {
     throw new Error('Stored loyalty offer settings are invalid.');
   }
-  const venueSettings = isRecord(venueResult.data?.data) ? venueResult.data.data : {};
-  const paymentMethods = Array.isArray(venueSettings.paymentMethods)
-    ? venueSettings.paymentMethods
-    : [];
+  const members = await signMembershipProofs(client, membersResult.data || []);
+  const requests = await Promise.all((attemptsResult.data || []).map(async (row) => {
+    const request = mapLoyaltyPaymentRequest(row);
+    if (row.proof_path) {
+      const { data: proof, error: proofError } = await client.storage.from(PAYMENT_PROOF_BUCKET)
+        .createSignedUrl(row.proof_path, 3600);
+      throwIfError(proofError, 'A loyalty payment proof could not be opened');
+      if (!proof) throw new Error('A loyalty payment proof could not be opened.');
+      request.proofImage = proof.signedUrl;
+    }
+    return request;
+  }));
   return {
-    members: await signMembershipProofs(client, membersResult.data || []),
+    members: [...members, ...requests],
     bookings: (bookingsResult.data || []).map((row) => row.data as JsonRecord),
     programSettings: settings === undefined ? DEFAULT_LOYALTY_PROGRAM_SETTINGS : settings,
-    paymentMethods,
   };
 }
 
+const mapLoyaltyPaymentRequest = (row: {
+  id: string;
+  reference: string;
+  details: unknown;
+  expected_amount_cents: number;
+  status: string;
+  payment_method?: string | null;
+  payment_reference?: string | null;
+  created_at: string;
+}): CustomerLoyaltyMember => {
+  if (!isRecord(row.details)) throw new Error('A membership request has invalid stored data.');
+  const details = row.details;
+  if (
+  typeof details.name !== 'string'
+  || typeof details.phone !== 'string'
+  || typeof details.email !== 'string'
+  ) throw new Error('A membership request has invalid customer details.');
+  const status = row.status;
+  const expiresAt = typeof details.paymentExpiresAt === 'string' ? details.paymentExpiresAt : undefined;
+  const paymentWindowExpired = status === 'approved_to_pay' && expiresAt
+    ? new Date(expiresAt).getTime() <= Date.now()
+    : false;
+  return {
+    ...(details as Partial<CustomerLoyaltyMember>),
+    id: row.id,
+    paymentAttemptId: row.id,
+  name: details.name,
+  phone: details.phone,
+  email: details.email,
+    approvalStatus: status,
+    membershipStatus: status === 'rejected'
+      ? 'Rejected'
+      : status === 'approved_to_pay' || status === 'payment_submitted' || status === 'pending'
+        ? 'ApprovedForPayment'
+        : 'PendingReview',
+    paymentStatus: status === 'payment_submitted'
+      ? 'PaymentSubmitted'
+      : status === 'pending'
+      ? 'CheckoutPending'
+      : status === 'approved_to_pay'
+        ? paymentWindowExpired ? 'PaymentExpired' : 'AwaitingPayment'
+        : status === 'expired'
+          ? 'PaymentExpired'
+          : status === 'rejected'
+            ? 'NotPaid'
+            : 'AwaitingApproval',
+    paymentAttemptReference: row.reference,
+    paymentMethod: row.payment_method || '',
+    paymentReference: row.payment_reference || '',
+    expectedPaymentAmount: row.expected_amount_cents / 100,
+    paymentExpiresAt: expiresAt,
+    paymentProofRejectedReason: typeof details.paymentProofRejectedReason === 'string'
+      ? details.paymentProofRejectedReason
+      : '',
+    paymentSubmittedAt: typeof details.createdAt === 'string' ? details.createdAt : row.created_at,
+    startedAt: typeof details.createdAt === 'string' ? details.createdAt : row.created_at,
+    validUntil: '',
+    proofImage: '',
+  };
+};
+
 export async function loadAdminLoyaltyMemberships(client: SupabaseClient) {
-  const { data, error } = await client.from('loyalty_memberships')
-    .select('data').order('created_at', { ascending: false });
-  throwIfError(error, 'Loyalty memberships could not be loaded');
-  return signMembershipProofs(client, data || []);
+  const [membersResult, attemptsResult] = await Promise.all([
+    client.from('loyalty_memberships').select('data').order('created_at', { ascending: false }),
+    client.from('customer_payment_attempts')
+      .select('id, reference, details, expected_amount_cents, status, payment_method, payment_reference, proof_path, created_at')
+      .eq('product_type', 'loyalty_membership')
+      .in('status', ['awaiting_approval', 'approved_to_pay', 'payment_submitted', 'pending', 'expired', 'rejected'])
+      .order('created_at', { ascending: false }),
+  ]);
+  throwIfError(membersResult.error, 'Loyalty memberships could not be loaded');
+  throwIfError(attemptsResult.error, 'Unpaid membership requests could not be loaded');
+  const members = await signMembershipProofs(client, membersResult.data || []);
+  const requests = await Promise.all((attemptsResult.data || []).map(async (row) => {
+    const request = mapLoyaltyPaymentRequest(row);
+    if (row.proof_path) {
+      const { data: proof, error: proofError } = await client.storage.from(PAYMENT_PROOF_BUCKET)
+        .createSignedUrl(row.proof_path, 3600);
+      throwIfError(proofError, 'A loyalty payment proof could not be opened');
+      if (!proof) throw new Error('A loyalty payment proof could not be opened.');
+      request.proofImage = proof.signedUrl;
+    }
+    return request;
+  }));
+  return [...members, ...requests];
 }
 
 export async function loadAdminLoyaltyProgramSettings(client: SupabaseClient) {
@@ -603,39 +1037,6 @@ export async function loadAdminLoyaltyProgramSettings(client: SupabaseClient) {
   if (!data) return DEFAULT_LOYALTY_PROGRAM_SETTINGS;
   if (!isLoyaltyProgramSettings(data.data)) throw new Error('Stored loyalty offer settings are invalid.');
   return data.data;
-}
-
-export async function submitCustomerLoyaltyMembership(
-  client: SupabaseClient,
-  userId: string,
-  member: CustomerLoyaltyMember,
-  proofDataUrl: string,
-) {
-  const response = await fetch(proofDataUrl);
-  if (!response.ok) throw new Error('The membership payment screenshot could not be prepared for upload.');
-  const blob = await response.blob();
-  const extension = blob.type === 'image/png' ? 'png' : blob.type === 'image/webp' ? 'webp' : 'jpg';
-  const proofPath = `${userId}/loyalty/${member.id}.${extension}`;
-  const { error: uploadError } = await client.storage.from(PAYMENT_PROOF_BUCKET)
-    .upload(proofPath, blob, { contentType: blob.type, upsert: false });
-  throwIfError(uploadError, 'Membership payment proof upload failed');
-  const membershipData = { ...member };
-  delete membershipData.proofImage;
-  const { data, error } = await client.rpc('submit_customer_loyalty_membership', {
-    p_membership: membershipData,
-    p_proof_path: proofPath,
-  });
-  if (error) {
-    const { error: cleanupError } = await client.storage.from(PAYMENT_PROOF_BUCKET).remove([proofPath]);
-    if (cleanupError) console.error('Unable to remove an unclaimed loyalty payment proof.', cleanupError);
-    throw new Error(`The membership request could not be saved: ${error.message}`);
-  }
-  if (!isRecord(data)) throw new Error('The membership request was saved but the server returned invalid data.');
-  const { data: signedUrl, error: signedUrlError } = await client.storage.from(PAYMENT_PROOF_BUCKET)
-    .createSignedUrl(proofPath, 3600);
-  throwIfError(signedUrlError, 'Your membership payment proof could not be opened');
-  if (!signedUrl) throw new Error('Your membership request was saved but its proof could not be opened.');
-  return { ...data, proofImage: signedUrl.signedUrl } as CustomerLoyaltyMember;
 }
 
 export async function updateAdminLoyaltyMembership(

@@ -45,6 +45,8 @@
 .customer-booking-history-schedule > strong { color: #2a3a30; font-size: 11px; }
 .customer-booking-history-payment { justify-items: end; }
 .customer-booking-history-payment > strong { color: #24352b; font-size: 12px; }
+.customer-booking-history-payment .customer-account-reserve { min-height: 30px; border: 0; cursor: pointer; }
+.customer-booking-history-payment .customer-account-reserve:disabled { opacity: .7; cursor: wait; }
 .customer-booking-status { padding: 4px 8px; border-radius: 20px; font-size: 9px; font-weight: 700; white-space: nowrap; }
 .customer-booking-status.pending { background: #fff5df; color: #94640b; }
 .customer-booking-status.paid { background: #e7f7ec; color: #16834a; }
@@ -75,6 +77,7 @@
 .customer-profile-account-actions .customer-account-back { border: 0; background: #18864a; color: #fff; }
 .customer-crop-backdrop { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; padding: 18px; background: rgba(18,33,24,.55); }
 .customer-delete-dialog { width: min(430px, 100%); padding: 24px; border: 1px solid #e0e8e3; border-radius: 18px; background: #fff; box-shadow: 0 20px 60px rgba(16,35,23,.22); }
+.manual-payment-dialog { width: min(570px, 100%); max-height: calc(100dvh - 32px); overflow-y: auto; }
 .customer-delete-dialog h2 { margin: 0 0 8px; color: #19271e; font: 700 20px 'Space Grotesk', sans-serif; }
 .customer-delete-dialog > p { margin: 0 0 15px; color: #68766e; font-size: 11px; line-height: 1.5; }
 .customer-delete-dialog form { display: grid; gap: 10px; }

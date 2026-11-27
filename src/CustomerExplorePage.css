@@ -47,6 +47,7 @@
 .customer-explore-rate-list > span > small { color: #839087; font-size: 12px; }
 .customer-explore-rate-list > span strong { white-space: nowrap; font-size: 16px; }
 .customer-explore-rate-list > span strong small { font: 400 10px 'DM Sans', sans-serif; }
+.customer-explore-rate-note { display: block; margin-top: 8px; color: #718079; font-size: 11px; }
 .customer-explore-court-info > a { display: flex; align-items: center; justify-content: center; gap: 7px; min-height: 44px; margin-top: 15px; border-radius: 10px; background: #eef7f0; color: #1e834b; font-size: 12px; font-weight: 700; text-decoration: none; }
 .customer-explore-openplays { display: flex; align-items: center; gap: 14px; margin-top: 28px; padding: 18px 20px; border: 1px solid #dfe9e2; border-radius: 16px; background: #fff; }
 .customer-explore-openplays-icon { width: 44px; height: 44px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 50%; background: #e8f5eb; color: #218851; }

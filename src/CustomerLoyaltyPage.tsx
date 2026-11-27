@@ -6,14 +6,11 @@ import {
   CircleCheck,
   Clock3,
   Phone,
-  ShieldCheck,
   Sparkles,
   Ticket,
   Trophy,
-  Upload,
   UserRound,
 } from 'lucide-react';
-import type { CustomerPaymentMethod } from './BookingCheckout';
 import {
   DEFAULT_LOYALTY_PROGRAM_SETTINGS,
   CustomerLoyaltyMember,
@@ -22,15 +19,19 @@ import {
   formatLoyaltyAmount,
   isLoyaltyPromoOpen,
   isActiveCustomerLoyaltyMember,
-  LOYALTY_MEMBER_RATE,
-  LOYALTY_REGULAR_RATE,
+  LOYALTY_HOURLY_DISCOUNT,
   normalizeLoyaltyPhone,
 } from './customerLoyalty';
-import { withDefaultGcashQr } from './paymentMethods';
 import CustomerLoyaltyNavLink from './CustomerLoyaltyNavLink';
 import CustomerProfileLink from './CustomerProfileLink';
-import PaymentQrViewer from './PaymentQrViewer';
-import { loadCustomerLoyaltyData, submitCustomerLoyaltyMembership } from './supabaseData';
+import ManualPaymentPanel from './ManualPaymentPanel';
+import type { PaymentMethod } from './paymentMethods';
+import {
+  loadCustomerLoyaltyData,
+  loadPublicPaymentMethods,
+  submitCustomerPaymentProof,
+  startCustomerProductCheckout,
+} from './supabaseData';
 import { isSupabaseConfigured, supabaseCustomer } from './supabaseClient';
 import { useCustomerSession } from './useCustomerSession';
 import './CustomerLoyaltyPage.css';
@@ -45,13 +46,6 @@ type LoyaltyBooking = {
   customerType: 'Member' | 'Regular';
   status: 'Pending' | 'Confirmed' | 'Cancelled';
 };
-
-const readImage = (file: File) => new Promise<string>((resolve, reject) => {
-  const reader = new FileReader();
-  reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('The image could not be read.'));
-  reader.onerror = () => reject(reader.error || new Error('The image could not be read.'));
-  reader.readAsDataURL(file);
-});
 
 const formatDate = (value: string) => {
   const date = new Date(/^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T12:00:00` : value);
@@ -93,29 +87,28 @@ function CustomerLoyaltyPage() {
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
   const [acceptedTerms, setAcceptedTerms] = useState(false);
-  const [paymentReference, setPaymentReference] = useState('');
-  const [proofImage, setProofImage] = useState('');
-  const [proofName, setProofName] = useState('');
-  const [proofAttested, setProofAttested] = useState(false);
-  const [paymentMethods, setPaymentMethods] = useState<CustomerPaymentMethod[]>([]);
   const [programSettings, setProgramSettings] = useState(DEFAULT_LOYALTY_PROGRAM_SETTINGS);
   const programSettingsRef = useRef(programSettings);
+  const [paymentMethods, setPaymentMethods] = useState<PaymentMethod[]>([]);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [dataError, setDataError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [submittingProof, setSubmittingProof] = useState(false);
   const [now, setNow] = useState(Date.now);
   const totalStamps = useMemo(() => member ? getConfirmedStamps(member, bookings, now) : 0, [bookings, member, now]);
   const cardStamps = totalStamps % 10;
   const membershipActive = member ? isActiveCustomerLoyaltyMember(member) : false;
-  const paymentMethod = paymentMethods.find((method) => method.label.trim() || method.accountNumber.trim());
   const promoOpen = isLoyaltyPromoOpen(programSettings, new Date(now));
   const promoStartsLater = `${new Date(now).getFullYear()}-${String(new Date(now).getMonth() + 1).padStart(2, '0')}-${String(new Date(now).getDate()).padStart(2, '0')}` < programSettings.promoStartDate;
 
   const refreshData = useCallback(async () => {
     if (!session || !supabaseCustomer) return;
     try {
-      const data = await loadCustomerLoyaltyData(supabaseCustomer, session.user.id);
+      const [data, methods] = await Promise.all([
+        loadCustomerLoyaltyData(supabaseCustomer, session.user.id),
+        loadPublicPaymentMethods(supabaseCustomer),
+      ]);
       setMembers(data.members);
       setBookings(data.bookings.map((item) => ({
         customer: typeof item.customer === 'string' ? item.customer : '',
@@ -127,14 +120,10 @@ function CustomerLoyaltyPage() {
         customerType: item.customerType === 'Member' ? 'Member' : 'Regular',
         status: item.status === 'Confirmed' ? 'Confirmed' : item.status === 'Cancelled' ? 'Cancelled' : 'Pending',
       })));
-      const methods = data.paymentMethods as CustomerPaymentMethod[];
-      setPaymentMethods(methods.length
-        ? withDefaultGcashQr(methods).filter((method) => /g[\s-]?cash/i.test(method.label))
-        : []);
+      setPaymentMethods(methods);
       if (JSON.stringify(programSettingsRef.current) !== JSON.stringify(data.programSettings)) {
         programSettingsRef.current = data.programSettings;
         setProgramSettings(data.programSettings);
-        setProofAttested(false);
       }
       setDataError('');
     } catch (loadError) {
@@ -212,8 +201,7 @@ function CustomerLoyaltyPage() {
     if (JSON.stringify(programSettings) !== JSON.stringify(currentProgramSettings)) {
       programSettingsRef.current = currentProgramSettings;
       setProgramSettings(currentProgramSettings);
-      setProofAttested(false);
-      setError('The membership offer changed. Confirm you paid the new exact amount before submitting.');
+      setError('The membership offer changed. Review the current amount and try again.');
       return;
     }
     setProgramSettings(currentProgramSettings);
@@ -225,90 +213,60 @@ function CustomerLoyaltyPage() {
         : `The membership offer ended on ${formatDate(currentProgramSettings.promoEndDate)}.`);
       return;
     }
-    if (!paymentMethod) {
-      setError('The venue has not configured a payment method. Please contact the venue.');
-      return;
-    }
-    if (!paymentReference.trim() || !proofImage || !proofAttested) {
-      setError('Enter your payment reference, upload a screenshot, and confirm the payment attestation.');
-      return;
-    }
-
     const existing = findCustomerLoyaltyMember(phone, email, session.user.id, latestData.members);
     if (existing && isActiveCustomerLoyaltyMember(existing)) {
       setMember(existing);
       setNotice('Your membership is already active.');
       return;
     }
-    if (existing?.membershipStatus === 'PendingReview') {
+    if (existing?.membershipStatus === 'PendingReview' || existing?.membershipStatus === 'ApprovedForPayment') {
       setMember(existing);
-      setNotice('Your membership payment is already waiting for review.');
+      setNotice(existing.membershipStatus === 'PendingReview'
+        ? 'Your request is waiting for venue approval. No payment has been taken.'
+        : 'Your request has been approved. Complete payment from this page or My Bookings.');
       return;
     }
 
-    const submittedAt = new Date();
-    const newMember: CustomerLoyaltyMember = {
-      id: `LOY-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      userId: session.user.id,
-      name: name.trim(),
-      phone: phone.trim(),
-      email: email.trim(),
-      startedAt: '',
-      validUntil: '',
-      membershipStatus: 'PendingReview',
-      paymentMethod: paymentMethod.label,
-      paymentReference: paymentReference.trim(),
-      proofImage,
-      paymentSubmittedAt: submittedAt.toISOString(),
-      expectedPaymentAmount: currentProgramSettings.membershipFee,
-      membershipDurationMonths: currentProgramSettings.membershipMonths,
-    };
-
     setSaving(true);
     try {
-      const savedMember = await submitCustomerLoyaltyMembership(
+      const request = await startCustomerProductCheckout(
         supabaseCustomer,
-        session.user.id,
-        newMember,
-        proofImage,
+        'loyalty_membership',
+        null,
+        { name: name.trim(), phone: phone.trim(), email: email.trim() },
+        Math.round(currentProgramSettings.membershipFee * 100),
       );
-      setMembers((current) => [savedMember, ...current]);
-      setMember(savedMember);
-      setPaymentReference('');
-      setProofImage('');
-      setProofName('');
-      setProofAttested(false);
-      setAcceptedTerms(false);
-      setNotice('Your payment proof was submitted. Your membership will activate after venue approval.');
-    } catch (saveError) {
-      console.error('Unable to save the customer loyalty membership.', saveError);
       await refreshData();
-      setError(saveError instanceof Error ? saveError.message : 'We could not save your membership. Please try again.');
+      setNotice(`Request ${request.requestReference} submitted. No payment has been taken.`);
+    } catch (saveError) {
+      console.error('Unable to submit the loyalty membership request.', saveError);
+      await refreshData();
+      setError(saveError instanceof Error ? saveError.message : 'Your membership request could not be submitted. Please try again.');
     } finally {
       setSaving(false);
     }
   };
 
-  const handleProofUpload = async (file?: File) => {
+  const submitMembershipProof = async (method: PaymentMethod, reference: string, proof: File) => {
+    if (!member?.paymentAttemptId || !supabaseCustomer) return;
+    setSubmittingProof(true);
     setError('');
-    setProofImage('');
-    setProofName('');
-    setProofAttested(false);
-    if (!file) return;
-    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
-      setError('Upload a JPG, PNG, or WebP payment screenshot.');
-      return;
-    }
-    if (file.size > 2 * 1024 * 1024) {
-      setError('Payment screenshots must be 2 MB or smaller.');
-      return;
-    }
     try {
-      setProofImage(await readImage(file));
-      setProofName(file.name);
-    } catch (readError) {
-      console.error('Unable to read the loyalty membership payment proof.', readError);
-      setError('The selected screenshot could not be opened. Please choose another image.');
+      await submitCustomerPaymentProof(
+        supabaseCustomer,
+        'loyalty_membership',
+        member.paymentAttemptId,
+        method.label,
+        reference,
+        proof,
+      );
+      await refreshData();
+      setNotice('Payment proof submitted. The venue will confirm after checking its account.');
+    } catch (paymentError) {
+      console.error('Unable to submit loyalty payment proof.', paymentError);
+      setError(paymentError instanceof Error ? paymentError.message : 'Payment proof could not be submitted.');
+    } finally {
+      setSubmittingProof(false);
     }
   };
 
@@ -338,7 +296,7 @@ function CustomerLoyaltyPage() {
         <a className="customer-loyalty-back" href="/explore"><ArrowLeft size={15} /> Back</a>
         {dataError && <p className="customer-loyalty-error" role="alert">{dataError}</p>}
         <section className="customer-loyalty-heading">
-          <div><span className="customer-loyalty-kicker"><Sparkles size={13} /> FOUNDING MEMBER REWARDS</span><h1>Play more and save more.</h1><p>Join the Match Point loyalty program for ₱{formatLoyaltyAmount(programSettings.membershipFee)}, save ₱50 per hour, and earn free play rewards.</p></div>
+          <div><span className="customer-loyalty-kicker"><Sparkles size={13} /> FOUNDING MEMBER REWARDS</span><h1>Play more and save more.</h1><p>Join the Match Point loyalty program for ₱{formatLoyaltyAmount(programSettings.membershipFee)}, save up to ₱{LOYALTY_HOURLY_DISCOUNT} per booked hour, and earn free play rewards.</p></div>
           {!membershipActive && <span className="customer-loyalty-free">₱{formatLoyaltyAmount(programSettings.membershipFee)} · {programSettings.membershipMonths} MONTHS</span>}
         </section>
 
@@ -376,45 +334,71 @@ function CustomerLoyaltyPage() {
               </>
             ) : member?.membershipStatus === 'PendingReview' ? (
               <section className="customer-loyalty-progress-panel customer-loyalty-payment-pending" role="status">
-                <span><Clock3 size={18} /> PAYMENT UNDER REVIEW</span>
+                <span><Clock3 size={18} /> REQUEST UNDER REVIEW</span>
                 <h2>Membership pending approval</h2>
-                <p>Your ₱{formatLoyaltyAmount(member.expectedPaymentAmount ?? programSettings.membershipFee)} payment proof has been submitted. The venue will verify the payment reference and exact amount in its official account before activating your {member.membershipDurationMonths ?? programSettings.membershipMonths}-month membership.</p>
+                <p>{member.paymentStatus === 'PaymentExpired'
+                  ? 'Your payment window expired. Contact the venue to ask for a new approval before paying.'
+                  : member.paymentAttemptId
+                    ? `No payment has been taken. If approved, you will be asked to pay ₱${formatLoyaltyAmount(member.expectedPaymentAmount ?? programSettings.membershipFee)} for ${member.membershipDurationMonths ?? programSettings.membershipMonths}.`
+                  : member.paymentStatus === 'Paid'
+                  ? `Your exact ₱${formatLoyaltyAmount(member.expectedPaymentAmount ?? programSettings.membershipFee)} GCash payment was confirmed by PayMongo. The venue will review your membership and activate it for ${member.membershipDurationMonths ?? programSettings.membershipMonths} months.`
+                  : 'Your legacy payment request is pending manual verification by the venue.'}</p>
                 {member.paymentReference && <small>Payment reference: <strong>{member.paymentReference}</strong></small>}
                 {member.paymentSubmittedAt && <small>Submitted: {formatDate(member.paymentSubmittedAt)}</small>}
-                {member.proofImage && <img src={member.proofImage} alt="Submitted membership payment proof" />}
+                {member.refundStatus === 'submitting' || member.refundStatus === 'processing'
+                  ? <small>Your refund is processing.</small>
+                  : member.refundStatus === 'failed' || member.refundStatus === 'review_required'
+                    ? <small role="alert">Your refund needs attention. Contact the venue with your payment reference.</small>
+                    : null}
+              </section>
+            ) : member?.membershipStatus === 'ApprovedForPayment' ? (
+              <section className="customer-loyalty-progress-panel customer-loyalty-payment-pending" role="status">
+                <span><Check size={18} /> {member.paymentStatus === 'PaymentSubmitted' ? 'PAYMENT PROOF SUBMITTED' : 'APPROVED · PAYMENT REQUIRED'}</span>
+                <h2>Your membership request is approved</h2>
+                <p>{member.paymentStatus === 'PaymentExpired'
+                  ? 'Your 24-hour payment window expired. Contact the venue to ask for a new approval before sending payment.'
+                  : member.paymentStatus === 'PaymentSubmitted'
+                    ? 'Your proof was submitted. The venue will verify the transfer in its account before activating your membership.'
+                    : `Send ₱${formatLoyaltyAmount(member.expectedPaymentAmount ?? programSettings.membershipFee)} using the venue payment details below, then upload proof within 24 hours.`}</p>
+                {member.paymentStatus !== 'PaymentExpired' && member.paymentStatus !== 'PaymentSubmitted' && (
+                  <ManualPaymentPanel
+                    methods={paymentMethods}
+                    amountCents={Math.round((member.expectedPaymentAmount ?? programSettings.membershipFee) * 100)}
+                    expiresAt={member.paymentExpiresAt}
+                    rejectedReason={member.paymentProofRejectedReason}
+                    submitting={submittingProof}
+                    error={error}
+                    onSubmit={(method, reference, proof) => { void submitMembershipProof(method, reference, proof); }}
+                  />
+                )}
+                {error && <p className="customer-loyalty-error" role="alert">{error}</p>}
               </section>
             ) : promoOpen ? (
               <section className="customer-loyalty-enroll">
                 <div className="customer-loyalty-enroll-icon"><Ticket size={21} /></div>
                 <h2>{member ? 'Activate your paid membership' : 'Become a founding member'}</h2>
-                <p>Membership costs ₱{formatLoyaltyAmount(programSettings.membershipFee)}, is valid for {programSettings.membershipMonths} months, and starts only after the venue approves your payment.</p>
-                {member?.membershipStatus === 'Rejected' && <p className="customer-loyalty-error" role="alert">Your previous payment was not approved. Please check the reference and upload the correct payment screenshot.</p>}
+                <p>Membership costs ₱{formatLoyaltyAmount(programSettings.membershipFee)} for {programSettings.membershipMonths} months. The venue reviews your request before any payment is taken.</p>
+                {member?.membershipStatus === 'Rejected' && <p className="customer-loyalty-error" role="alert">{member.refundStatus === 'succeeded'
+                  ? 'Your previous membership payment was refunded.'
+                  : member.refundStatus === 'manual_required'
+                    ? 'Your request was not approved. If you sent payment directly, contact the venue to verify the transfer and arrange any manual refund.'
+                    : 'Your previous membership request was not approved. Contact the venue if you need help with its refund.'}</p>}
                 {member && !member.membershipStatus && <p className="customer-loyalty-error" role="status">Existing memberships now require verified payment to remain active. Submit payment to activate the new 3-month membership.</p>}
                 <form onSubmit={enroll}>
                   <label><span><UserRound size={14} /> Player name</span><input required autoComplete="name" value={name} onChange={(event) => setName(event.target.value)} placeholder="Enter your full name" /></label>
                   <label><span><Phone size={14} /> Contact number</span><input required type="tel" autoComplete="tel" value={phone} onChange={(event) => setPhone(event.target.value)} placeholder="09xx xxx xxxx" /></label>
                   <label><span>Email <small>(optional, for card lookup)</small></span><input type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="you@example.com" /></label>
                   <div className="customer-loyalty-payment">
-                    <strong>Pay exactly ₱{formatLoyaltyAmount(programSettings.membershipFee)} using {paymentMethod?.label || 'the venue payment method'}</strong>
-                    {paymentMethod?.qrImage && <PaymentQrViewer imageClassName="customer-loyalty-payment-qr" src={paymentMethod.qrImage} label={paymentMethod.label} />}
-                    {paymentMethod?.accountName && <span>Account name: <b>{paymentMethod.accountName}</b></span>}
-                    {paymentMethod?.accountNumber && <span>Account number: <b>{paymentMethod.accountNumber}</b></span>}
-                    {paymentMethod?.note && <small>{paymentMethod.note}</small>}
-                    {!paymentMethod && <small>The venue has not configured a payment method. Please contact the venue.</small>}
+                    <strong>Amount due if approved: ₱{formatLoyaltyAmount(programSettings.membershipFee)}</strong>
+                    <span>No payment is taken until the venue approves your request.</span>
                   </div>
-                  <label><span>Payment reference number</span><input required maxLength={80} value={paymentReference} onChange={(event) => { setPaymentReference(event.target.value); setProofAttested(false); }} placeholder="Reference from your completed payment" /></label>
-                  <label className={`customer-loyalty-proof-upload${proofImage ? ' has-image' : ''}`}>{proofImage ? <img src={proofImage} alt="Payment proof preview" /> : <><Upload size={18} /><span>Upload payment screenshot</span><small>JPG, PNG, or WebP · max 2 MB</small></>}<input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => { void handleProofUpload(event.target.files?.[0]); }} /></label>
-                  {proofName && <span className="customer-loyalty-proof-name"><Check size={13} /> {proofName}</span>}
-                  <p className="customer-loyalty-payment-warning">Screenshots can be edited. The venue must verify the reference and exact amount in its official payment account.</p>
-                  <label className="customer-loyalty-terms-check"><input required type="checkbox" checked={proofAttested} onChange={(event) => setProofAttested(event.target.checked)} /><span>I confirm this is an unedited screenshot of my completed exact ₱{formatLoyaltyAmount(programSettings.membershipFee)} payment and the reference is accurate.</span></label>
                   <label className="customer-loyalty-terms-check"><input required type="checkbox" checked={acceptedTerms} onChange={(event) => setAcceptedTerms(event.target.checked)} /><span>I agree to the loyalty card terms and conditions.</span></label>
                   {error && <p className="customer-loyalty-error">{error}</p>}
                   {notice && <p className="customer-loyalty-success"><Check size={15} /> {notice}</p>}
-                  <button type="submit" className="customer-loyalty-submit" disabled={sessionLoading || saving || !paymentMethod || !proofImage || !paymentReference.trim() || !proofAttested}>
-                    {sessionLoading ? 'Checking sign-in…' : saving ? 'Submitting…' : `Submit ₱${formatLoyaltyAmount(programSettings.membershipFee)} payment`} <CircleCheck size={16} />
+                  <button type="submit" className="customer-loyalty-submit" disabled={sessionLoading || saving}>
+                    {sessionLoading ? 'Checking sign-in…' : saving ? 'Submitting request…' : 'Submit membership request'} <CircleCheck size={16} />
                   </button>
                 </form>
-                <small className="customer-loyalty-storage-note"><ShieldCheck size={13} /> Your membership request and payment proof are saved securely for venue review.</small>
               </section>
             ) : (
               <section className="customer-loyalty-enroll customer-loyalty-offer-ended" role="status">
@@ -431,7 +415,7 @@ function CustomerLoyaltyPage() {
             <section className="customer-loyalty-how">
               <h2>Membership details</h2>
               <div><span>₱</span><p><strong>Membership fee · ₱{formatLoyaltyAmount(programSettings.membershipFee)}</strong><small>Valid for {programSettings.membershipMonths} months after payment approval.</small></p></div>
-              <div><span>1</span><p><strong>Regular · ₱{LOYALTY_REGULAR_RATE}/hour</strong><small>Member rate · ₱{LOYALTY_MEMBER_RATE}/hour. Save ₱{LOYALTY_REGULAR_RATE - LOYALTY_MEMBER_RATE} every hour.</small></p></div>
+              <div><span>1</span><p><strong>Loyalty savings</strong><small>Active members save up to ₱{LOYALTY_HOURLY_DISCOUNT} off the regular court rate for every booked hour.</small></p></div>
               <div><span>3</span><p><strong>Earn a free hour</strong><small>Get 1 stamp for every paid 3-hour session. Collect 10 stamps to earn 1 hour of free play.</small></p></div>
             </section>
             <section className="customer-loyalty-terms">
