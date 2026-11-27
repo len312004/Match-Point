@@ -1,0 +1,147 @@
+.customer-loyalty-page { min-height: 100vh; color: #241e26; background: #f7f5f7; font-family: 'DM Sans', sans-serif; }
+.customer-loyalty-page .customer-header { height: 64px; padding: 0 32px; display: flex; align-items: center; gap: 30px; background: rgba(255,255,255,.96); border-bottom: 1px solid #ebe4ec; position: sticky; top: 0; z-index: 10; }
+.customer-loyalty-page .customer-brand { display: flex; align-items: center; gap: 9px; color: #241e26; text-decoration: none; font: 700 17px 'Space Grotesk', sans-serif; white-space: nowrap; }
+.customer-loyalty-page .customer-brand img { width: 35px; height: 35px; object-fit: cover; border-radius: 50%; }
+.customer-loyalty-page .customer-brand > span > span { color: #168a4b; }
+.customer-loyalty-page .customer-nav { display: flex; justify-content: center; align-items: center; gap: 28px; flex: 1; }
+.customer-loyalty-page .customer-nav a { color: #6f6670; font-size: 12px; font-weight: 600; text-decoration: none; }
+.customer-loyalty-page .customer-nav a.active { color: #168b4b; }
+.customer-loyalty-page .customer-profile { display: flex; align-items: center; gap: 8px; color: #2a242b; text-decoration: none; font-size: 11px; }
+.customer-loyalty-page .customer-profile > span { width: 31px; height: 31px; display: grid; place-items: center; border-radius: 50%; background: #e8f4ec; color: #17854a; font-weight: 700; }
+.customer-loyalty-page .customer-profile strong { display: flex; flex-direction: column; }
+.customer-loyalty-page .customer-profile small { color: #817882; font-weight: 400; }
+.customer-loyalty-content { max-width: 1120px; margin: 0 auto; padding: 24px 24px 60px; }
+.customer-loyalty-back { display: inline-flex; align-items: center; gap: 6px; margin-bottom: 20px; color: #756a76; font-size: 11px; text-decoration: none; }
+.customer-loyalty-back:hover { color: #18864a; }
+.customer-loyalty-heading { display: flex; justify-content: space-between; align-items: flex-end; gap: 18px; margin-bottom: 21px; }
+.customer-loyalty-kicker { display: inline-flex; align-items: center; gap: 5px; color: #16864a; font-size: 9px; font-weight: 700; letter-spacing: 1.1px; }
+.customer-loyalty-heading h1 { margin: 7px 0 5px; color: #241d25; font: 700 28px 'Space Grotesk', sans-serif; letter-spacing: -.7px; }
+.customer-loyalty-heading p { max-width: 570px; margin: 0; color: #746b75; font-size: 12px; line-height: 1.5; }
+.customer-loyalty-free { padding: 7px 11px; border: 1px solid #d5ebdc; border-radius: 15px; background: #edf8f0; color: #17844a; font-size: 9px; font-weight: 700; white-space: nowrap; }
+.customer-loyalty-layout { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 20px; align-items: start; }
+.customer-loyalty-main { min-width: 0; }
+.customer-loyalty-enroll, .customer-loyalty-progress-panel, .customer-loyalty-how, .customer-loyalty-terms { border: 1px solid #ebe3ec; border-radius: 16px; background: #fff; box-shadow: 0 5px 16px rgba(48,31,49,.04); }
+.customer-loyalty-enroll { max-width: 620px; padding: 24px; }
+.customer-loyalty-enroll-icon { width: 42px; height: 42px; display: grid; place-items: center; margin-bottom: 11px; border-radius: 13px; background: #f8e9f4; color: #a23c82; }
+.customer-loyalty-enroll h2 { margin: 0; color: #241e26; font: 700 19px 'Space Grotesk', sans-serif; }
+.customer-loyalty-enroll > p { margin: 6px 0 17px; color: #766d77; font-size: 11px; line-height: 1.5; }
+.customer-loyalty-enroll form { display: flex; flex-direction: column; gap: 12px; }
+.customer-loyalty-enroll form > label:not(.customer-loyalty-terms-check) { display: flex; flex-direction: column; gap: 6px; color: #3e3540; font-size: 10px; font-weight: 700; }
+.customer-loyalty-enroll form > label > span { display: flex; align-items: center; gap: 5px; }
+.customer-loyalty-enroll form > label > span svg { color: #218851; }
+.customer-loyalty-enroll form > label > span small { color: #8a818b; font-size: 9px; font-weight: 400; }
+.customer-loyalty-enroll input:not([type=checkbox]) { min-height: 39px; padding: 9px 11px; border: 1px solid #e6dfe7; border-radius: 9px; outline: none; color: #302833; background: #fdfbfd; font: 400 11px 'DM Sans', sans-serif; }
+.customer-loyalty-enroll input:not([type=checkbox]):focus { border-color: #58a975; box-shadow: 0 0 0 3px rgba(56,158,93,.12); }
+.customer-loyalty-terms-check { display: flex; align-items: flex-start; gap: 7px; color: #746b75; font-size: 9px; line-height: 1.4; }
+.customer-loyalty-terms-check input { margin: 1px 0 0; accent-color: #168b4b; }
+.customer-loyalty-submit { min-height: 40px; display: flex; justify-content: center; align-items: center; gap: 7px; margin-top: 2px; border-radius: 10px; background: #168b4b; color: #fff; font-size: 11px; font-weight: 700; }
+.customer-loyalty-submit:disabled { opacity: .5; cursor: not-allowed; }
+.customer-loyalty-storage-note { display: flex; justify-content: center; align-items: center; gap: 5px; margin-top: 11px; color: #827984; font-size: 8px; }
+.customer-loyalty-storage-note svg { color: #288954; }
+.customer-loyalty-error { margin: 0; color: #b6383d; font-size: 10px; }
+.customer-loyalty-success { display: flex; align-items: center; gap: 6px; margin: 12px 0 0; color: #16814a; font-size: 10px; }
+.customer-loyalty-card { position: relative; display: grid; grid-template-columns: 41% 59%; min-height: 338px; overflow: hidden; border: 1px solid rgba(73,43,70,.15); border-radius: 18px; background: #28242a; box-shadow: 0 13px 28px rgba(40,28,40,.16); }
+.customer-loyalty-card-info { position: relative; z-index: 1; display: flex; flex-direction: column; padding: 19px 18px 17px; background: linear-gradient(137deg, #f8c7ec, #f4b7e5 70%, #e99fd6); }
+.customer-loyalty-card-info > img { width: 43px; height: 43px; object-fit: contain; border-radius: 50%; }
+.customer-loyalty-script { margin-top: 5px; color: #201522; font: italic 700 30px 'Space Grotesk', sans-serif; letter-spacing: -1.6px; }
+.customer-loyalty-card-word { margin-top: -3px; color: #201522; font: 700 13px 'Space Grotesk', sans-serif; letter-spacing: 5px; }
+.customer-loyalty-card-name, .customer-loyalty-card-phone { display: flex; flex-direction: column; gap: 3px; margin-top: 13px; padding: 6px 8px; border: 1px solid rgba(32,21,34,.5); border-radius: 4px; background: rgba(255,255,255,.48); }
+.customer-loyalty-card-name small, .customer-loyalty-card-phone small, .customer-loyalty-card-dates small { color: #403144; font-size: 7px; font-weight: 600; letter-spacing: .3px; }
+.customer-loyalty-card-name strong, .customer-loyalty-card-phone strong { overflow: hidden; color: #241c26; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.customer-loyalty-card-dates { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 11px; }
+.customer-loyalty-card-dates > span { display: flex; flex-direction: column; gap: 3px; padding: 5px 6px; border: 1px solid rgba(32,21,34,.45); border-radius: 4px; background: rgba(255,255,255,.44); }
+.customer-loyalty-card-dates strong { color: #241c26; font-size: 8px; }
+.customer-loyalty-card-rewards { position: relative; display: flex; flex-direction: column; align-items: center; padding: 22px 13px 12px 4px; color: #fff; text-align: center; }
+.customer-loyalty-reward-kicker { color: #fff; font: 700 16px 'Space Grotesk', sans-serif; letter-spacing: .5px; }
+.customer-loyalty-card-rewards > strong { margin-top: 2px; color: #f2c5e5; font: italic 700 22px 'Space Grotesk', sans-serif; line-height: 1.05; }
+.customer-loyalty-card-rewards > small { margin-top: 4px; color: #ded8df; font-size: 8px; line-height: 1.3; }
+.customer-loyalty-stamps { width: min(100%, 300px); display: grid; grid-template-columns: repeat(5, 1fr); gap: 7px; margin: 15px auto 0; }
+.customer-loyalty-stamps > span { width: 100%; aspect-ratio: 1; display: grid; place-items: center; padding: 3px; border: 2px solid #e9dfe7; border-radius: 50%; background: #f7f0f5; box-shadow: inset 0 0 0 2px rgba(53,38,53,.08); }
+.customer-loyalty-stamps > span i { width: 100%; height: 100%; display: grid; place-items: center; border-radius: 50%; color: #a39aa2; background: radial-gradient(circle, #ddd5dc 1px, #f3edf2 2px); font-style: normal; }
+.customer-loyalty-stamps > span.earned { border-color: #c9ef74; background: #8bd326; }
+.customer-loyalty-stamps > span.earned i { color: #fff; background: #61b814; }
+.customer-loyalty-stamps > span.reward-stamp { border-color: #d3ef91; background: #e9f2d5; }
+.customer-loyalty-stamps > span.reward-stamp i { color: #42931c; background: #97e52d; }
+.customer-loyalty-stamps > span.reward-stamp.earned { border-color: #fff; background: #a4e535; }
+.customer-loyalty-card-count { margin-top: 6px; color: #f7d8ed; font-size: 8px; font-weight: 700; }
+.customer-loyalty-progress-panel { margin-top: 13px; padding: 15px; }
+.customer-loyalty-progress-copy { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; align-items: center; }
+.customer-loyalty-progress-copy > span { display: flex; align-items: center; gap: 5px; grid-column: 1 / -1; color: #18844a; font-size: 8px; font-weight: 700; letter-spacing: .5px; }
+.customer-loyalty-progress-copy > strong { color: #302832; font: 700 13px 'Space Grotesk', sans-serif; }
+.customer-loyalty-progress-copy > small { color: #7d737e; font-size: 9px; }
+.customer-loyalty-progress-track { height: 6px; margin-top: 12px; overflow: hidden; border-radius: 5px; background: #eee8ef; }
+.customer-loyalty-progress-track > span { height: 100%; display: block; border-radius: inherit; background: linear-gradient(90deg, #168b4b, #4cb978); transition: width .2s ease; }
+.customer-loyalty-meta { display: flex; flex-wrap: wrap; gap: 8px 15px; margin-top: 12px; }
+.customer-loyalty-meta > span { display: flex; align-items: center; gap: 4px; color: #756b76; font-size: 8px; }
+.customer-loyalty-meta svg { color: #258751; }
+.customer-loyalty-meta strong { color: #3b323d; font-size: 8px; }
+.customer-loyalty-switch { margin-top: 11px; padding: 4px 0; background: transparent; color: #16844a; font-size: 9px; font-weight: 600; text-decoration: underline; }
+.customer-loyalty-sidebar { display: flex; flex-direction: column; gap: 13px; }
+.customer-loyalty-how, .customer-loyalty-terms { padding: 16px; }
+.customer-loyalty-how h2, .customer-loyalty-terms h2 { margin: 0 0 13px; color: #2c232e; font: 700 13px 'Space Grotesk', sans-serif; }
+.customer-loyalty-how > div { display: flex; align-items: flex-start; gap: 9px; margin-top: 12px; }
+.customer-loyalty-how > div > span { width: 23px; height: 23px; flex: 0 0 auto; display: grid; place-items: center; border-radius: 50%; background: #e8f5eb; color: #18864a; font-size: 9px; font-weight: 700; }
+.customer-loyalty-how p { display: flex; flex-direction: column; gap: 3px; margin: 0; }
+.customer-loyalty-how strong { color: #403643; font-size: 9px; }
+.customer-loyalty-how small { color: #7e747f; font-size: 8px; line-height: 1.4; }
+.customer-loyalty-terms { background: #28242a; color: #f5eef5; }
+.customer-loyalty-terms h2 { color: #fff; }
+.customer-loyalty-terms ul { display: flex; flex-direction: column; gap: 8px; margin: 0; padding-left: 15px; color: #e5dfe6; font-size: 8px; line-height: 1.45; }
+.customer-loyalty-payment { display: flex; flex-direction: column; gap: 7px; padding: 12px; border: 1px solid #dcebe0; border-radius: 10px; background: #f5faf6; color: #37433a; font-size: 10px; }
+.customer-loyalty-payment > strong { color: #157b42; font-size: 11px; }
+.customer-loyalty-payment > span b { color: #2e3a32; }
+.customer-loyalty-payment > small { color: #726f73; line-height: 1.45; }
+.customer-loyalty-payment-qr { width: 170px; height: 170px; object-fit: contain; }
+.customer-loyalty-proof-upload { position: relative; min-height: 84px; display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 4px; padding: 10px; border: 1px dashed #7eb58c; border-radius: 10px; background: #f8fbf8; color: #25834a; cursor: pointer; text-align: center; }
+.customer-loyalty-proof-upload span { font-size: 10px; font-weight: 700; }
+.customer-loyalty-proof-upload small { color: #7e747f; font-size: 8px; }
+.customer-loyalty-proof-upload input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.customer-loyalty-proof-upload.has-image { min-height: 0; padding: 7px; }
+.customer-loyalty-proof-upload img { max-width: 100%; max-height: 190px; object-fit: contain; }
+.customer-loyalty-proof-name { display: flex; align-items: center; gap: 5px; color: #18844a; font-size: 9px; }
+.customer-loyalty-payment-warning { margin: 0; color: #8a5a1f; font-size: 9px; line-height: 1.45; }
+.customer-loyalty-payment-pending { display: flex; flex-direction: column; gap: 9px; padding: 20px; }
+.customer-loyalty-payment-pending > span { display: flex; align-items: center; gap: 7px; color: #9a6a17; font-size: 10px; font-weight: 700; letter-spacing: .6px; }
+.customer-loyalty-payment-pending h2 { margin: 0; color: #302832; font: 700 18px 'Space Grotesk', sans-serif; }
+.customer-loyalty-payment-pending p { margin: 0; color: #726a73; font-size: 11px; line-height: 1.55; }
+.customer-loyalty-payment-pending > small { color: #726a73; font-size: 9px; }
+.customer-loyalty-payment-pending > small strong { color: #302832; }
+.customer-loyalty-payment-pending > img { max-width: 100%; max-height: 220px; object-fit: contain; align-self: flex-start; border: 1px solid #e8e2e8; border-radius: 8px; }
+.customer-loyalty-offer-ended > p { margin: 6px 0 0; color: #746b75; font-size: 11px; line-height: 1.5; }
+
+@media (max-width: 780px) {
+  .customer-loyalty-page .customer-header { height: auto; min-height: 60px; flex-wrap: wrap; gap: 12px; padding: 9px 14px; }
+  .customer-loyalty-page .customer-nav { order: 3; width: 100%; justify-content: space-between; gap: 8px; }
+  .customer-loyalty-page .customer-nav a { font-size: 10px; }
+  .customer-loyalty-page .customer-profile { margin-left: auto; }
+  .customer-loyalty-content { padding: 18px 14px 40px; }
+  .customer-loyalty-layout { grid-template-columns: 1fr; }
+  .customer-loyalty-sidebar { display: grid; grid-template-columns: 1fr 1fr; }
+}
+
+@media (max-width: 520px) {
+  .customer-loyalty-page .customer-nav a { min-height:40px; }
+  .customer-loyalty-heading { align-items: flex-start; flex-direction: column; }
+  .customer-loyalty-heading h1 { font-size: 24px; }
+  .customer-loyalty-enroll { padding: 18px; }
+  .customer-loyalty-card { grid-template-columns: 42% 58%; min-height: 278px; border-radius: 14px; }
+  .customer-loyalty-card-info { padding: 13px 11px 12px; }
+  .customer-loyalty-card-info > img { width: 34px; height: 34px; }
+  .customer-loyalty-script { font-size: 24px; }
+  .customer-loyalty-card-word { font-size: 11px; letter-spacing: 4px; }
+  .customer-loyalty-card-name, .customer-loyalty-card-phone { margin-top: 9px; padding: 5px; }
+  .customer-loyalty-card-dates { gap: 4px; margin-top: 8px; }
+  .customer-loyalty-card-dates > span { padding: 4px; }
+  .customer-loyalty-card-dates small { font-size: 6px; }
+  .customer-loyalty-card-dates strong { font-size: 7px; }
+  .customer-loyalty-card-rewards { padding: 16px 8px 9px 2px; }
+  .customer-loyalty-reward-kicker { font-size: 12px; }
+  .customer-loyalty-card-rewards > strong { font-size: 17px; }
+  .customer-loyalty-stamps { gap: 5px; margin-top: 12px; }
+  .customer-loyalty-stamps > span { padding: 2px; border-width: 1px; }
+  .customer-loyalty-stamps svg { width: 13px; height: 13px; }
+  .customer-loyalty-sidebar { grid-template-columns: 1fr; }
+  .customer-loyalty-progress-copy { grid-template-columns: 1fr; }
+  .customer-loyalty-enroll input:not([type=checkbox]) { min-height:44px; font-size:16px; }
+  .customer-loyalty-submit { min-height:44px; }
+}

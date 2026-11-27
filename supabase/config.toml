@@ -1,0 +1,7 @@
+project_id = "courtflow"
+
+[functions.delete-customer-account]
+verify_jwt = true
+
+[functions.admin-username-auth]
+verify_jwt = false

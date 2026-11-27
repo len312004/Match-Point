@@ -1,0 +1,15 @@
+.payment-qr-viewer-trigger { display: block; padding: 0; border: 0; border-radius: 10px; background: transparent; line-height: 0; cursor: zoom-in; }
+.payment-qr-viewer-trigger:focus-visible { outline: 3px solid #168b4b; outline-offset: 3px; }
+.payment-qr-viewer-backdrop { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 20px; background: rgba(15,24,18,.82); backdrop-filter: blur(5px); }
+.payment-qr-viewer-dialog { position: relative; display: flex; flex-direction: column; align-items: center; max-width: 94vw; max-height: 94vh; padding: 14px; border: 1px solid rgba(255,255,255,.2); border-radius: 16px; background: #fff; box-shadow: 0 24px 70px rgba(0,0,0,.4); }
+.payment-qr-viewer-dialog > img { display: block; max-width: min(86vw, 680px); max-height: 82vh; object-fit: contain; }
+.payment-qr-viewer-dialog > p { margin: 9px 36px 0; color: #53645a; font-size: 13px; text-align: center; }
+.payment-qr-viewer-close { position: absolute; top: 8px; right: 8px; z-index: 1; width: 34px; height: 34px; display: grid; place-items: center; border: 1px solid #e1e8e3; border-radius: 50%; background: #fff; color: #33443a; box-shadow: 0 2px 8px rgba(0,0,0,.12); }
+.payment-qr-viewer-close:hover { background: #f0f6f2; }
+
+@media (max-width: 480px) {
+  .payment-qr-viewer-backdrop { padding: 10px; }
+  .payment-qr-viewer-dialog { padding: 9px; border-radius: 12px; }
+  .payment-qr-viewer-dialog > img { max-width: 88vw; max-height: 84vh; }
+  .payment-qr-viewer-dialog > p { font-size: 11px; }
+}
