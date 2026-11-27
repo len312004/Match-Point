@@ -1314,3 +1314,9 @@ body,
     padding-bottom: 70px !important;
   }
 }
+
+
+.venue-save-row { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:4px; }
+.venue-save-row small { color:#78867e; font-size:11px; }
+.venue-save-button { background:#15914f; color:#fff; border-radius:10px; padding:11px 18px; font-weight:700; }
+.venue-save-button:disabled { background:#a5d4b8; cursor:default; }

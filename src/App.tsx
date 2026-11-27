@@ -1900,6 +1900,10 @@ function SettingsView() {
                 <label>Address<div className="input-with-icon"><MapPin size={14} /><input value={address} onChange={(event) => { markChanged(); setAddress(event.target.value); }} /></div></label>
                 <label>Phone (optional)<input value={phone} onChange={(event) => { markChanged(); setPhone(event.target.value); }} /></label>
                 <label>Description (optional)<textarea value={description} onChange={(event) => { markChanged(); setDescription(event.target.value); }} /></label>
+                <div className="venue-save-row">
+                 <small>{saved ? 'All changes saved' : 'You have unsaved changes.'}</small>
+                 <button type="button" className="venue-save-button" onClick={() => { void saveChanges(); }} disabled={saved}>Save changes</button>
+                </div>
               </div>
             </div>
           </div>
@@ -1961,7 +1965,7 @@ function SettingsView() {
       </div>
     </div>
     {saveError && <p className="admin-session-error" role="alert">{saveError}</p>}
-    <div className="settings-save-bar"><div><ShieldCheck size={16} /><span><b>All changes saved</b><small>{saved ? 'Your data is securely stored in Supabase.' : 'You have unsaved changes.'}</small></span></div><button onClick={() => { void saveChanges(); }} disabled={saved}>Save changes</button></div>
+    {tab !== 'Venue' && <div className="settings-save-bar"><div><ShieldCheck size={16} /><span><b>All changes saved</b><small>{saved ? 'Your data is securely stored in Supabase.' : 'You have unsaved changes.'}</small></span></div><button onClick={() => { void saveChanges(); }} disabled={saved}>Save changes</button></div>}
   </div>;
 }
 
