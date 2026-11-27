@@ -1900,10 +1900,7 @@ function SettingsView() {
                 <label>Address<div className="input-with-icon"><MapPin size={14} /><input value={address} onChange={(event) => { markChanged(); setAddress(event.target.value); }} /></div></label>
                 <label>Phone (optional)<input value={phone} onChange={(event) => { markChanged(); setPhone(event.target.value); }} /></label>
                 <label>Description (optional)<textarea value={description} onChange={(event) => { markChanged(); setDescription(event.target.value); }} /></label>
-                <div className="venue-save-row">
-                 <small>{saved ? 'All changes saved' : 'You have unsaved changes.'}</small>
-                 <button type="button" className="venue-save-button" onClick={() => { void saveChanges(); }} disabled={saved}>Save changes</button>
-                </div>
+                <SettingsSaveRow saved={saved} onSave={() => { void saveChanges(); }} />
               </div>
             </div>
           </div>
@@ -1912,6 +1909,7 @@ function SettingsView() {
         {tab === 'Amenities' && <section className="settings-card">
           <SettingsCardTitle icon={Check} title="Amenities" description="Select what your venue offers — this helps players choose you." />
           <div className="amenity-list">{amenityOptions.map((amenity) => <button key={amenity} className={amenities.includes(amenity) ? 'selected' : ''} onClick={() => toggleAmenity(amenity)}><Check size={14} />{amenity}</button>)}</div>
+          <SettingsSaveRow saved={saved} onSave={() => { void saveChanges(); }} />
         </section>}
 
         {tab === 'Payments' && <section className="settings-card payment-card">
@@ -1924,11 +1922,12 @@ function SettingsView() {
               <label>Account name<input value={method.accountName} onChange={(event) => updatePayment(method.id, 'accountName', event.target.value)} /></label>
               <label>Account number / handle<input value={method.accountNumber} onChange={(event) => updatePayment(method.id, 'accountNumber', event.target.value)} /></label>
               <label>Note to customer (optional)<textarea value={method.note} onChange={(event) => updatePayment(method.id, 'note', event.target.value)} /></label>
-              <div className="payment-actions"><button className="settings-save" onClick={saveChanges}>Save</button><button className="remove-button" onClick={() => { markChanged(); setPaymentMethods((current) => current.filter((item) => item.id !== method.id)); }}><X size={14} />Remove</button></div>
+              <div className="payment-actions"><button type="button" className="venue-save-button" onClick={() => { void saveChanges(); }}>Save</button><button className="remove-button" onClick={() => { markChanged(); setPaymentMethods((current) => current.filter((item) => item.id !== method.id)); }}><X size={14} />Remove</button></div>
             </div>
           </div>)}
           {paymentQrError && <p className="settings-payment-error">{paymentQrError}</p>}
           <button className="add-method" onClick={() => { markChanged(); setPaymentMethods((current) => [...current, { id: Date.now(), label: 'Paymaya', accountName: '', accountNumber: '', note: '' }]); }}>＋ Add payment method</button>
+          <SettingsSaveRow saved={saved} onSave={() => { void saveChanges(); }} />
         </section>}
 
         {tab === 'Convenience fee' && <section className="settings-grid-two">
@@ -1947,6 +1946,7 @@ function SettingsView() {
             <div className="fee-example">{feePlan === 'per3Hours'
               ? `Example — a 3-hr booking at ₱550/hr: court ₱1,650 + ₱5 fee = ${feePayer === 'player' ? 'player pays ₱1,655' : 'player pays ₱1,650 (you cover ₱5)'}`
               : `Example — a 2-hr booking at ₱550/hr: court ₱1,100 + ₱18 fee = ${feePayer === 'player' ? 'player pays ₱1,118' : 'player pays ₱1,100 (you cover ₱18)'}`}</div>
+            <SettingsSaveRow saved={saved} onSave={() => { void saveChanges(); }} />
           </div>
         </section>}
 
@@ -1955,17 +1955,25 @@ function SettingsView() {
           <div className="rule-row"><div><b>Reservation hold</b><span>How long a customer's selected slots are held.</span></div><div className="stepper"><button onClick={() => { markChanged(); setReservationHold(Math.max(1, reservationHold - 1)); }}>−</button><strong>{reservationHold}</strong><button onClick={() => { markChanged(); setReservationHold(reservationHold + 1); }}>＋</button><em>minutes</em></div></div>
           <div className="rule-row"><div><b>Max expired reservations/day</b><span>How many times a customer can let a reservation expire.</span></div><div className="stepper"><button onClick={() => { markChanged(); setExpiredReservations(Math.max(1, expiredReservations - 1)); }}>−</button><strong>{expiredReservations}</strong><button onClick={() => { markChanged(); setExpiredReservations(expiredReservations + 1); }}>＋</button></div></div>
           <label className="booking-start">Booking day starts at<select value={bookingStart} onChange={(event) => { markChanged(); setBookingStart(event.target.value); }}>{['12 AM','1 AM','2 AM','3 AM','4 AM','5 AM','6 AM'].map((time) => <option key={time}>{time}</option>)}</select></label>
+          <SettingsSaveRow saved={saved} onSave={() => { void saveChanges(); }} />
         </section>}
 
         {tab === 'Notifications' && <section className="settings-card">
           <SettingsCardTitle icon={CircleHelp} title="Notifications" description="Play an audible alert when a new booking arrives." />
           <div className="notification-toggle"><span><CircleHelp size={16} /><div><b>Play sound on new bookings</b><small>On — you’ll hear a sound.</small></div></span><button className={`switch ${soundEnabled ? 'on' : ''}`} onClick={() => { markChanged(); setSoundEnabled((current) => !current); }}><i /></button></div>
           <div className="sound-panel"><small>CURRENT SOUND</small><div className="sound-row"><button onClick={previewSound}><ArrowRight size={14} />Ping</button><span>▁ ▃ ▅ ▇ ▅ ▃ ▁</span></div><div className="sound-actions"><button onClick={previewSound}>▷ Preview default</button><label>↥ Upload custom sound<input type="file" accept="audio/mp3,audio/wav,audio/ogg" onChange={(event) => { const file = event.target.files?.[0]; if (file) { markChanged(); setCustomSound(file.name); } }} /></label></div>{customSound && <small className="uploaded-sound">Custom: {customSound}</small>}<small className="file-help">Accepts MP3, WAV, or OGG · Max 500 KB</small></div>
+          <SettingsSaveRow saved={saved} onSave={() => { void saveChanges(); }} />
         </section>}
       </div>
     </div>
     {saveError && <p className="admin-session-error" role="alert">{saveError}</p>}
-    {tab !== 'Venue' && <div className="settings-save-bar"><div><ShieldCheck size={16} /><span><b>All changes saved</b><small>{saved ? 'Your data is securely stored in Supabase.' : 'You have unsaved changes.'}</small></span></div><button onClick={() => { void saveChanges(); }} disabled={saved}>Save changes</button></div>}
+  </div>;
+}
+
+function SettingsSaveRow({ saved, onSave }: { saved: boolean; onSave: () => void }) {
+  return <div className="venue-save-row">
+    <small>{saved ? 'All changes saved' : 'You have unsaved changes.'}</small>
+    <button type="button" className="venue-save-button" onClick={onSave} disabled={saved}>Save changes</button>
   </div>;
 }
 
