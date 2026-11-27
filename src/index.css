@@ -1291,3 +1291,26 @@ body,
 @media (min-width: 1051px) {
   .booking-summary { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
+
+
+/* Keep right-side buttons clear of the Netlify badge */
+.settings-save-bar,
+.court-editor-footer {
+  padding-right: 230px !important;
+}
+
+.selection-bar {
+  padding-right: 230px !important;
+}
+
+/* Normal page content: extra room at the bottom */
+.page-content { padding-bottom: 90px; }
+
+@media (max-width: 720px) {
+  .settings-save-bar,
+  .court-editor-footer,
+  .selection-bar {
+    padding-right: 12px !important;
+    padding-bottom: 70px !important;
+  }
+}
