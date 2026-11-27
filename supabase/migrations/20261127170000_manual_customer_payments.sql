@@ -497,7 +497,7 @@ revoke all on function public.confirm_customer_booking_manual_payment(uuid) from
 revoke all on function public.confirm_customer_product_manual_payment(text, uuid) from public;
 
 grant execute on function public.submit_customer_booking_payment_proof(uuid, text, text, text) to authenticated;
-grant execute on function public.submit_customer_product_payment_proof(text, uuid, text, text) to authenticated;
+grant execute on function public.submit_customer_product_payment_proof(text, uuid, text, text, text) to authenticated;
 grant execute on function public.reject_customer_booking_payment_proof(uuid, text) to authenticated;
 grant execute on function public.reject_customer_product_payment_proof(text, uuid, text) to authenticated;
 grant execute on function public.confirm_customer_booking_manual_payment(uuid) to authenticated;
