@@ -267,7 +267,7 @@ function BookingCheckout({
         {step === 'submitted' && (
           <div className="checkout-submitted" role="status">
             <h2 id="checkout-title">Request submitted</h2>
-            <p>Your booking request is awaiting venue approval. No payment has been taken.</p>
+            <p>Your booking request is awaiting venue approval. Your time is held for up to 24 hours. No payment has been taken.</p>
             <strong>Reference: {requestReference}</strong>
             <p>If approved, open My Bookings to view the venue payment details and upload proof within 24 hours.</p>
             <button type="button" className="checkout-primary" onClick={onClose}>Done</button>

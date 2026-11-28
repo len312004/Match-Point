@@ -105,3 +105,8 @@
   .customer-booking-history-payment { justify-items: start; }
   .customer-account-bookings-heading { align-items: flex-start; flex-direction: column; }
 }
+
+.customer-booking-ref { color: #8a968f; font-size: 9px; }
+.customer-booking-delete { min-height: 30px; display: inline-flex; align-items: center; gap: 5px; padding: 0 10px; border: 1px solid #f0d7d4; border-radius: 8px; background: #fff; color: #a3312c; font-size: 10px; font-weight: 700; cursor: pointer; }
+.customer-delete-dialog textarea { min-height: 80px; padding: 9px 10px; border: 1px solid #dce5df; border-radius: 8px; outline: none; color: #26372d; font: 400 11px 'DM Sans', sans-serif; resize: vertical; }
+.customer-refund-photo { width: 100%; max-height: 60vh; object-fit: contain; border-radius: 10px; border: 1px solid #e3ebe5; margin-bottom: 10px; }

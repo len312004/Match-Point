@@ -11,6 +11,8 @@ import {
   ShieldCheck,
   Trash2,
   UserRound,
+  Undo2,
+  Eye,
 } from 'lucide-react';
 import CustomerBookingPage from './CustomerBookingPage';
 import ManualPaymentPanel from './ManualPaymentPanel';
@@ -23,6 +25,15 @@ import {
 } from './supabaseData';
 import { useCustomerSession } from './useCustomerSession';
 import './CustomerAuthPage.css';
+import { bookingHasFinished } from './customerLoyalty';
+import {
+  getRefundProofUrl,
+  hideMyBooking,
+  loadMyHiddenBookings,
+  loadMyRefunds,
+  requestBookingRefund,
+  type BookingRefund,
+} from './refundData';
 
 type AuthMode = 'register' | 'login' | 'forgot';
 
@@ -52,6 +63,7 @@ type CustomerHistoryEntry = {
   paymentMethod?: string;
   paymentReference?: string;
   paymentProofRejectedReason?: string;
+  paymentStatus?: string;
 };
 
 const isCustomerHistoryEntry = (value: unknown): value is CustomerHistoryEntry =>
@@ -303,6 +315,13 @@ function CustomerMyBookingsPage({ user }: { user: User }) {
   const [paymentMethodsError, setPaymentMethodsError] = useState('');
   const [proofError, setProofError] = useState('');
   const [proofNotice, setProofNotice] = useState('');
+  const [refunds, setRefunds] = useState<Record<string, BookingRefund>>({});
+  const [refundError, setRefundError] = useState('');
+  const [dialog, setDialog] = useState<{ type: 'refund' | 'proof' | 'delete'; booking: CustomerHistoryEntry } | null>(null);
+  const [refundReason, setRefundReason] = useState('');
+  const [proofUrl, setProofUrl] = useState('');
+  const [dialogBusy, setDialogBusy] = useState(false);
+  const [dialogError, setDialogError] = useState('');
 
   useEffect(() => {
     let active = true;
@@ -430,8 +449,19 @@ function CustomerMyBookingsPage({ user }: { user: User }) {
         });
         const allEntries = [...entries, ...unpaidBookingRequests, ...productRequests]
           .sort((first, second) => new Date(second.createdAt || 0).getTime() - new Date(first.createdAt || 0).getTime());
+                let refundMap: Record<string, BookingRefund> = {};
+        let hidden = new Set<string>();
+        let refundLoadError = '';
+        try {
+          [refundMap, hidden] = await Promise.all([loadMyRefunds(supabase), loadMyHiddenBookings(supabase)]);
+        } catch (extrasError) {
+          console.error('Unable to load refund records.', extrasError);
+          refundLoadError = extrasError instanceof Error ? extrasError.message : 'Refund records could not be loaded.';
+        }
         if (!active) return;
-        setBookings(allEntries);
+        setRefunds(refundMap);
+        setRefundError(refundLoadError);
+        setBookings(allEntries.filter((entry) => !hidden.has(entry.reference)));
         setBookingError('');
       } catch (historyError) {
         console.error('Unable to load shared customer booking history.', historyError);
@@ -462,7 +492,7 @@ function CustomerMyBookingsPage({ user }: { user: User }) {
     if (booking.paymentRequestStatus === 'expired') return { label: 'Payment window expired · contact venue', className: 'cancelled' };
     if (booking.paymentRequestStatus === 'rejected') {
       return booking.refundStatus === 'manual_required'
-        ? { label: 'Request rejected · contact venue about direct transfer', className: 'cancelled' }
+        ? { label: 'Request rejected · you can request a refund', className: 'cancelled' }
         : { label: 'Not approved · no payment taken', className: 'cancelled' };
     }
     if (booking.rejected) return { label: 'Rejected', className: 'cancelled' };
@@ -506,6 +536,59 @@ function CustomerMyBookingsPage({ user }: { user: User }) {
     }
   };
 
+    const closeDialog = () => {
+    setDialog(null);
+    setDialogError('');
+    setDialogBusy(false);
+    setRefundReason('');
+    setProofUrl('');
+  };
+
+  const openProofDialog = async (booking: CustomerHistoryEntry) => {
+    const proofPath = refunds[booking.reference]?.proofPath;
+    if (!supabase || !proofPath) return;
+    setDialog({ type: 'proof', booking });
+    setDialogError('');
+    setProofUrl('');
+    try {
+      setProofUrl(await getRefundProofUrl(supabase, proofPath));
+    } catch (proofLoadError) {
+      console.error('Unable to open the refund proof.', proofLoadError);
+      setDialogError(proofLoadError instanceof Error ? proofLoadError.message : 'The refund photo could not be opened.');
+    }
+  };
+
+  const submitRefundRequest = async () => {
+    if (!supabase || !dialog) return;
+    setDialogBusy(true);
+    setDialogError('');
+    try {
+      const saved = await requestBookingRefund(supabase, dialog.booking.reference, refundReason, dialog.booking.email || user.email || '');
+      setRefunds((current) => ({ ...current, [saved.reference]: saved }));
+      setProofNotice(`Refund requested for ${saved.reference}. The venue will send your money back and upload a photo here.`);
+      closeDialog();
+    } catch (requestError) {
+      console.error('Unable to request the refund.', requestError);
+      setDialogError(requestError instanceof Error ? requestError.message : 'Your refund request could not be sent.');
+      setDialogBusy(false);
+    }
+  };
+
+  const deleteBooking = async () => {
+    if (!supabase || !dialog) return;
+    setDialogBusy(true);
+    setDialogError('');
+    try {
+      await hideMyBooking(supabase, dialog.booking.reference);
+      setBookings((current) => current.filter((item) => item.reference !== dialog.booking.reference));
+      closeDialog();
+    } catch (deleteError) {
+      console.error('Unable to delete the booking.', deleteError);
+      setDialogError(deleteError instanceof Error ? deleteError.message : 'The booking could not be deleted.');
+      setDialogBusy(false);
+    }
+  };
+  
   return (
     <main className="customer-auth-page customer-account-page">
       <section className="customer-account-card">
@@ -521,19 +604,38 @@ function CustomerMyBookingsPage({ user }: { user: User }) {
             <a className="customer-account-reserve" href="/court/court#booking"><CalendarPlus size={14} /> Reserve a court</a>
           </div>
           {bookingError && <p className="customer-auth-error" role="alert">{bookingError}</p>}
+          {refundError && <p className="customer-auth-error" role="alert">{refundError}</p>}
           {!bookingError && bookings.length === 0 && <p className="customer-account-empty">No bookings or payment requests found for this account.</p>}
           {proofNotice && <p className="customer-auth-message" role="status">{proofNotice}</p>}
-          {bookings.map((booking) => (
-            <BookingHistoryCard
-              key={booking.reference}
-              booking={booking}
-              status={statusForBooking(booking)}
-              onPay={booking.paymentRequestStatus === 'approved_to_pay'
-                ? () => { void payForRequest(booking); }
-                : undefined}
-              paying={payingAttemptId === booking.paymentAttemptId}
-            />
-          ))}
+            {bookings.map((booking) => {
+            const refund = refunds[booking.reference];
+            const closed = booking.rejected || booking.status === 'Cancelled' || booking.paymentRequestStatus === 'rejected';
+            const completed = booking.status === 'Confirmed' && bookingHasFinished(booking.date, booking.time, Date.now());
+            return (
+              <BookingHistoryCard
+                key={booking.reference}
+                booking={booking}
+                status={refund?.status === 'refunded'
+              ? {
+                label: `Successfully refunded${refund.amount != null ? ` · ₱${refund.amount.toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : ''}`,
+                className: 'paid',
+              }
+              : refund?.status === 'requested'
+                ? { label: 'Refund requested · waiting for the venue', className: 'pending' }
+                : statusForBooking(booking)}
+                refund={refund}
+                canRequestRefund={closed && booking.refundStatus === 'manual_required' && !refund}
+                canDelete={completed || refund?.status === 'refunded'}
+                onPay={booking.paymentRequestStatus === 'approved_to_pay'
+                  ? () => { void payForRequest(booking); }
+                  : undefined}
+                onRequestRefund={() => { setRefundReason(''); setDialogError(''); setDialog({ type: 'refund', booking }); }}
+                onViewProof={() => { void openProofDialog(booking); }}
+                onDelete={() => { setDialogError(''); setDialog({ type: 'delete', booking }); }}
+                paying={payingAttemptId === booking.paymentAttemptId}
+              />
+            );
+          })}
         </section>
         <div className="customer-account-actions">
           <button type="button" className="customer-account-back" onClick={navigateBackToBookingPage}>
@@ -557,6 +659,33 @@ function CustomerMyBookingsPage({ user }: { user: User }) {
             error={proofError}
             onSubmit={(method, reference, proof) => { void submitProof(method, reference, proof); }}
           />
+        </section>
+      </div>}
+             {dialog && <div className="customer-crop-backdrop" role="presentation" onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !dialogBusy) closeDialog();
+      }}>
+        <section className="customer-delete-dialog" role="dialog" aria-modal="true">
+          {dialog.type === 'refund' && <>
+            <h2>Request a refund</h2>
+            <p>{dialog.booking.reference} · {dialog.booking.amount}. The venue will send the money back manually and upload a photo of the transfer here.</p>
+            <label>Reason (optional)<textarea maxLength={500} value={refundReason} onChange={(event) => setRefundReason(event.target.value)} placeholder="e.g. Please refund to my GCash 09xx xxx xxxx" /></label>
+          </>}
+          {dialog.type === 'proof' && <>
+            <h2>Refund proof</h2>
+            <p>{dialog.booking.reference}{refunds[dialog.booking.reference]?.amount != null ? ` · Refunded ₱${refunds[dialog.booking.reference].amount?.toLocaleString('en-PH', { minimumFractionDigits: 2 })}` : ''}</p>
+            {proofUrl ? <img className="customer-refund-photo" src={proofUrl} alt={`Refund proof for ${dialog.booking.reference}`} /> : !dialogError && <p>Loading photo…</p>}
+            {refunds[dialog.booking.reference]?.adminNote && <p>Note from venue: {refunds[dialog.booking.reference].adminNote}</p>}
+          </>}
+          {dialog.type === 'delete' && <>
+            <h2>Delete this booking?</h2>
+            <p>{dialog.booking.reference} will be removed from your My Bookings list. The venue keeps its own records.</p>
+          </>}
+          {dialogError && <p className="customer-auth-error" role="alert">{dialogError}</p>}
+          <div className="customer-profile-form-actions">
+            <button type="button" className="customer-profile-cancel" onClick={closeDialog} disabled={dialogBusy}>{dialog.type === 'proof' ? 'Close' : 'Cancel'}</button>
+            {dialog.type === 'refund' && <button type="button" className="customer-profile-save" disabled={dialogBusy} onClick={() => { void submitRefundRequest(); }}>{dialogBusy ? 'Sending…' : 'Send refund request'}</button>}
+            {dialog.type === 'delete' && <button type="button" className="customer-delete-confirm" disabled={dialogBusy} onClick={() => { void deleteBooking(); }}><Trash2 size={14} /> {dialogBusy ? 'Deleting…' : 'Delete booking'}</button>}
+          </div>
         </section>
       </div>}
     </main>
@@ -799,12 +928,24 @@ function CustomerAccountPage({ user }: { user: User }) {
 function BookingHistoryCard({
   booking,
   status,
+  refund,
+  canRequestRefund,
+  canDelete,
   onPay,
+  onRequestRefund,
+  onViewProof,
+  onDelete,
   paying,
 }: {
   booking: CustomerHistoryEntry;
   status: { label: string; className: string };
+  refund?: BookingRefund;
+  canRequestRefund: boolean;
+  canDelete: boolean;
   onPay?: () => void;
+  onRequestRefund: () => void;
+  onViewProof: () => void;
+  onDelete: () => void;
   paying: boolean;
 }) {
   return (
@@ -812,11 +953,15 @@ function BookingHistoryCard({
       <div className="customer-booking-history-schedule">
         <span><CalendarDays size={15} /> {booking.date}</span>
         <strong>{booking.court} · {booking.time}</strong>
+        <small className="customer-booking-ref">{booking.reference}</small>
       </div>
       <div className="customer-booking-history-payment">
         <strong>{booking.amount}</strong>
         <span className={`customer-booking-status ${status.className}`}>{status.label}</span>
         {onPay && <button type="button" className="customer-account-reserve" onClick={onPay} disabled={paying}>{paying ? 'Opening payment details…' : <><CreditCard size={14} /> Pay / upload proof</>}</button>}
+        {canRequestRefund && <button type="button" className="customer-account-reserve" onClick={onRequestRefund}><Undo2 size={14} /> Request refund</button>}
+        {refund?.status === 'refunded' && refund.proofPath && <button type="button" className="customer-account-reserve" onClick={onViewProof}><Eye size={14} /> View refund proof</button>}
+        {canDelete && <button type="button" className="customer-booking-delete" onClick={onDelete}><Trash2 size={13} /> Delete</button>}
       </div>
     </article>
   );

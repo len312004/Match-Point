@@ -142,6 +142,15 @@ export async function loadBookingAvailability(client: SupabaseClient) {
   return (data || []) as BookingAvailabilityRow[];
 }
 
+const trySignProof = async (client: SupabaseClient, path: string) => {
+  const { data, error } = await client.storage.from(PAYMENT_PROOF_BUCKET).createSignedUrl(path, 3600);
+  if (error || !data) {
+    console.error('A payment proof could not be opened.', path, error);
+    return '';
+  }
+  return data.signedUrl;
+};
+
 const throwIfError = (error: { message: string } | null, context: string) => {
   if (error) throw new Error(`${context}: ${error.message}`);
 };
@@ -354,12 +363,7 @@ export async function loadAdminBookings(client: SupabaseClient) {
     record.remarks = notesByReference.get(row.reference) || '';
     const proofPath = typeof record.proofImage === 'string' ? record.proofImage : '';
     if (proofPath && !proofPath.startsWith('data:')) {
-      const { data: signedUrl, error: signedUrlError } = await client.storage
-        .from(PAYMENT_PROOF_BUCKET)
-        .createSignedUrl(proofPath, 3600);
-      throwIfError(signedUrlError, 'A booking payment proof could not be opened');
-      if (!signedUrl) throw new Error('A booking payment proof could not be opened.');
-      record.proofImage = signedUrl.signedUrl;
+      record.proofImage = await trySignProof(client, proofPath);
     }
     return record;
   }));
@@ -369,13 +373,8 @@ export async function loadAdminBookings(client: SupabaseClient) {
     const approvalWindowExpired = row.status === 'approved_to_pay'
       && typeof row.expires_at === 'string'
       && new Date(row.expires_at).getTime() <= Date.now();
-    if (row.proof_path) {
-      const { data: proof, error: proofError } = await client.storage
-        .from(PAYMENT_PROOF_BUCKET)
-        .createSignedUrl(row.proof_path, 3600);
-      throwIfError(proofError, 'A booking payment proof could not be opened');
-      if (!proof) throw new Error('A booking payment proof could not be opened.');
-      request.proofImage = proof.signedUrl;
+        if (row.proof_path) {
+      request.proofImage = await trySignProof(client, row.proof_path);
     }
     request.reference = row.reference;
     request.paymentAttemptId = row.id;

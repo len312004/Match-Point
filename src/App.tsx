@@ -25,10 +25,11 @@ import {
   Sparkles,
   Ticket,
   Trash2,
+  Upload,
   UserRoundPlus,
   Users,
   WalletCards,
-  X,
+  X,  
 } from 'lucide-react';
 import {
   addLoyaltyMembershipMonths,
@@ -83,11 +84,21 @@ import {
   reviewCustomerBookingRequest,
   reviewCustomerProductRequest,
 } from './supabaseData';
+import {
+  getRefundProofUrl,
+  hideAdminBooking,
+  loadAdminBookingExtras,
+  saveRefundProof,
+  saveRequestRemarks,
+  validateRefundProofFile,
+  type BookingRefund,
+} from './refundData';
 
 type View = 'home' | 'bookings' | 'open-plays' | 'courts' | 'loyalty' | 'settings';
 type DateRangeLabel = 'All dates' | 'Today' | 'This week' | 'This month' | 'Custom range';
 type CustomDateRange = { start: string; end: string };
 type Status = 'Pending' | 'Confirmed' | 'Cancelled';
+type StatusFilter = 'All' | Status | 'RefundRequested' | 'Refunded';
 type CustomerType = 'Member' | 'Regular';
 
 const getVenueName = () => {
@@ -138,6 +149,7 @@ type Booking = {
   endTime?: string;
   remarks?: string;
   createdAt?: string;
+  conflict?: 'reserved' | 'earlier' | 'first';
 };
 
 const isBookingRecord = (value: Record<string, unknown>): value is Booking =>
@@ -270,7 +282,49 @@ const refreshLegacyBooking = (booking: Booking): Booking => {
   const amount = formatCurrency(calculateBookingAmount(booking.time, customerType, booking.court));
   return { ...booking, customerType, time: booking.time.replace(/\s+-\s+/g, ' – '), duration: getBookingDuration(booking.time), amount };
 };
+// Money counted as received: confirmed bookings, paid bookings, and bookings later refunded.
 
+const bookingWasCollected = (booking: Booking, refund?: BookingRefund) =>
+  booking.status === 'Confirmed' || booking.paymentStatus === 'Paid' || refund?.status === 'refunded';
+
+const getRevenueTotals = (bookings: Booking[], refunds: Record<string, BookingRefund>) => {
+  let collected = 0;
+  let refunded = 0;
+  let upcoming = 0;
+  let pendingRefunds = 0;
+  let pendingRefundCount = 0;
+  bookings.forEach((booking) => {
+    const refund = refunds[booking.reference];
+    const total = getBookingTotalAmount(booking);
+    if (bookingWasCollected(booking, refund)) collected += total;
+    else if (booking.status === 'Pending') upcoming += total;
+    if (refund?.status === 'refunded') refunded += refund.amount ?? total;
+    else if (refund?.status === 'requested') {
+      pendingRefunds += total;
+      pendingRefundCount += 1;
+    }
+  });
+   return { collected, refunded, net: Math.max(0, collected - refunded), upcoming, pendingRefunds, pendingRefundCount };
+};
+
+const getRequestConflicts = (bookings: Booking[]) => {
+  const result: Record<string, 'reserved' | 'earlier' | 'first'> = {};
+  const isWaiting = (booking: Booking) => booking.paymentAttemptId && booking.paymentStatus === 'AwaitingApproval';
+  const overlaps = (first: Booking, second: Booking) =>
+    first.court === second.court
+    && Boolean(first.bookingDate && first.bookingDate === second.bookingDate)
+    && Boolean(first.startTime && first.endTime && second.startTime && second.endTime)
+    && first.startTime! < second.endTime!
+    && second.startTime! < first.endTime!;
+  bookings.filter(isWaiting).forEach((request) => {
+    const others = bookings.filter((other) =>
+      other.reference !== request.reference && other.status !== 'Cancelled' && overlaps(request, other));
+    if (others.some((other) => !isWaiting(other))) result[request.reference] = 'reserved';
+    else if (others.some((other) => (other.createdAt || '') < (request.createdAt || ''))) result[request.reference] = 'earlier';
+    else if (others.length) result[request.reference] = 'first';
+  });
+  return result;
+};
 const navItems: { label: string; icon: typeof Grid2X2; view?: View; badge?: string }[] = [
   { label: 'Home', icon: Grid2X2, view: 'home' },
   { label: 'Bookings', icon: Ticket, view: 'bookings' },
@@ -286,11 +340,15 @@ function App() {
   const [range, setRange] = useState<DateRangeLabel>('All dates');
   const [customDateRange, setCustomDateRange] = useState<CustomDateRange | null>(null);
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'All' | Status>('All');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('All');
   const [customerTypeFilter, setCustomerTypeFilter] = useState<'All' | CustomerType>('All');
   const [menuOpen, setMenuOpen] = useState<string | null>(null);
   const [bookingRows, setBookingRows] = useState<Booking[]>([]);
   const [bookingDataError, setBookingDataError] = useState('');
+  const [refunds, setRefunds] = useState<Record<string, BookingRefund>>({});
+  const [hiddenRefs, setHiddenRefs] = useState<Set<string>>(() => new Set());
+  const [requestNotes, setRequestNotes] = useState<Record<string, string>>({});
+  const [extrasError, setExtrasError] = useState('');
   const [confirmBooking, setConfirmBooking] = useState<Booking | null>(null);
   const [copied, setCopied] = useState(false);
   const [toast, setToast] = useState(false);
@@ -301,6 +359,8 @@ function App() {
   const [receiptBooking, setReceiptBooking] = useState<Booking | null>(null);
   const [rescheduleBooking, setRescheduleBooking] = useState<Booking | null>(null);
   const [proofBooking, setProofBooking] = useState<Booking | null>(null);
+  const [refundBooking, setRefundBooking] = useState<Booking | null>(null);
+  const [deleteBooking, setDeleteBooking] = useState<Booking | null>(null);
   const [courtModalOpen, setCourtModalOpen] = useState(false);
   const [customRangeOpen, setCustomRangeOpen] = useState(false);
 
@@ -333,6 +393,18 @@ function App() {
         console.error('Unable to load shared admin booking data.', error);
         if (active) setBookingDataError(error instanceof Error ? error.message : 'Bookings could not be loaded.');
       }
+
+      try {
+        const extras = await loadAdminBookingExtras(client);
+        if (!active) return;
+        setRefunds(extras.refunds);
+        setHiddenRefs(extras.hidden);
+        setRequestNotes(extras.notes);
+        setExtrasError('');
+      } catch (error) {
+        console.error('Unable to load refund and deleted-booking records.', error);
+        if (active) setExtrasError(error instanceof Error ? error.message : 'Refund records could not be loaded.');
+      }
     };
 
     void refreshBookings();
@@ -353,16 +425,28 @@ function App() {
     updateVenueName();
     return () => window.removeEventListener('storage', updateVenueName);
   }, [view]);
-
+  const requestConflicts = useMemo(() => getRequestConflicts(bookingRows), [bookingRows]);
   const filteredBookings = useMemo(
-    () => bookingRows.filter((booking) => {
-      const matchesSearch = `${booking.reference} ${booking.customer} ${booking.email} ${booking.court} ${booking.customerType}`.toLowerCase().includes(search.toLowerCase());
-      const matchesStatus = statusFilter === 'All' || booking.status === statusFilter;
-      const matchesCustomerType = customerTypeFilter === 'All' || booking.customerType === customerTypeFilter;
-      const matchesRange = bookingMatchesDateRange(booking, range, customDateRange, new Date());
-      return matchesSearch && matchesStatus && matchesCustomerType && matchesRange;
-    }),
-    [bookingRows, customDateRange, customerTypeFilter, range, search, statusFilter],
+    () => bookingRows
+      .filter((booking) => !hiddenRefs.has(booking.reference))
+      .map((booking) => ({ ...booking, conflict: requestConflicts[booking.reference] }))
+      .map((booking) => (booking.remarks || !requestNotes[booking.reference]
+        ? booking
+        : { ...booking, remarks: requestNotes[booking.reference] }))
+      .filter((booking) => {
+        const refund = refunds[booking.reference];
+        const matchesSearch = `${booking.reference} ${booking.customer} ${booking.email} ${booking.court} ${booking.customerType}`.toLowerCase().includes(search.toLowerCase());
+        const matchesStatus = statusFilter === 'All'
+          || (statusFilter === 'RefundRequested'
+            ? refund?.status === 'requested'
+            : statusFilter === 'Refunded'
+              ? refund?.status === 'refunded'
+              : booking.status === statusFilter);
+        const matchesCustomerType = customerTypeFilter === 'All' || booking.customerType === customerTypeFilter;
+        const matchesRange = bookingMatchesDateRange(booking, range, customDateRange, new Date());
+        return matchesSearch && matchesStatus && matchesCustomerType && matchesRange;
+      }),
+    [bookingRows, customDateRange, customerTypeFilter, hiddenRefs, range, refunds, requestNotes, search, statusFilter],
   );
 
   const handleConfirmBooking = async (booking: Booking) => {
@@ -416,7 +500,7 @@ function App() {
           refundStatus: 'manual_required',
         });
         setBookingRows((await loadAdminBookings(supabase)).filter(isBookingRecord));
-        setBookingDataError('The booking was cancelled. This direct payment cannot be refunded by Courtflow; arrange the refund manually through the venue account.');
+        setBookingDataError('The booking was cancelled. Send the refund manually, then use "Upload refund proof" in the booking menu.');
         setRejectBooking(null);
         setMenuOpen(null);
         return;
@@ -454,16 +538,47 @@ function App() {
       return;
     }
     try {
-      const savedRemarks = await saveAdminBookingRemarks(supabase, booking.reference, remarks);
-      setBookingRows((current) => current.map((row) =>
-        row.reference === booking.reference ? { ...row, remarks: savedRemarks } : row,
-      ));
+      if (booking.paymentAttemptId) {
+        const savedRemarks = await saveRequestRemarks(supabase, booking.reference, remarks);
+        setRequestNotes((current) => ({ ...current, [booking.reference]: savedRemarks }));
+      } else {
+        const savedRemarks = await saveAdminBookingRemarks(supabase, booking.reference, remarks);
+        setBookingRows((current) => current.map((row) =>
+          row.reference === booking.reference ? { ...row, remarks: savedRemarks } : row,
+        ));
+      }
       setRemarksBooking(null);
       setBookingDataError('');
     } catch (error) {
       console.error('Unable to save booking remarks.', error);
       setBookingDataError(error instanceof Error ? error.message : 'Booking remarks could not be saved.');
     }
+  };
+
+  const handleSaveRefundProof = async (booking: Booking, amount: number, note: string, file: File | null) => {
+    if (!supabase) throw new Error('The shared Supabase database is not configured.');
+    const existing = refunds[booking.reference];
+    const saved = await saveRefundProof(supabase, {
+      reference: booking.reference,
+      userId: booking.userId || existing?.userId || null,
+      customerEmail: booking.email,
+      amount,
+      note,
+      file,
+      existingProofPath: existing?.proofPath ?? null,
+    });
+    setRefunds((current) => ({ ...current, [booking.reference]: saved }));
+    setRefundBooking(null);
+  };
+
+  const handleDeleteBooking = async (booking: Booking) => {
+    if (!supabase) throw new Error('The shared Supabase database is not configured.');
+    if (refunds[booking.reference]?.status === 'requested') {
+      throw new Error('This customer is waiting for a refund. Upload the refund proof before deleting the booking.');
+    }
+    await hideAdminBooking(supabase, booking.reference);
+    setHiddenRefs((current) => new Set(current).add(booking.reference));
+    setDeleteBooking(null);
   };
 
   const handleRescheduleBooking = async (
@@ -527,6 +642,8 @@ function App() {
     }
   };
 
+  const dataError = bookingDataError || extrasError;
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -549,17 +666,17 @@ function App() {
         </div>
       </header>
       {adminSignOutError && <div className="admin-session-error" role="alert">{adminSignOutError}</div>}
-      {bookingDataError && <div className="admin-session-error" role="alert">{bookingDataError}</div>}
+      {dataError && <div className="admin-session-error" role="alert">{dataError}</div>}
 
       <main className="page-content">
         {view === 'home' ? (
-          <HomeView range={range} customDateRange={customDateRange} setRange={setRange} onCopy={handleCopy} copied={copied} onAction={handleNav} onReviewPending={() => { setStatusFilter('Pending'); setView('bookings'); }} onAddCourt={() => setCourtModalOpen(true)} onManageCourts={() => setView('courts')} onCustomRange={() => setCustomRangeOpen(true)} bookings={bookingRows} />
+          <HomeView range={range} customDateRange={customDateRange} setRange={setRange} onCopy={handleCopy} copied={copied} onAction={handleNav} onReviewPending={() => { setStatusFilter('Pending'); setView('bookings'); }} onAddCourt={() => setCourtModalOpen(true)} onManageCourts={() => setView('courts')} onCustomRange={() => setCustomRangeOpen(true)} bookings={bookingRows} refunds={refunds} />
         ) : view === 'bookings' ? (
-          <BookingsView range={range} setRange={setRange} search={search} setSearch={setSearch} statusFilter={statusFilter} setStatusFilter={setStatusFilter} customerTypeFilter={customerTypeFilter} setCustomerTypeFilter={setCustomerTypeFilter} bookings={filteredBookings} menuOpen={menuOpen} setMenuOpen={setMenuOpen} onConfirm={setConfirmBooking} onReject={setRejectBooking} onRemarks={setRemarksBooking} onReceipt={setReceiptBooking} onReschedule={setRescheduleBooking} onProof={setProofBooking} onCustomRange={() => setCustomRangeOpen(true)} />
+          <BookingsView range={range} setRange={setRange} search={search} setSearch={setSearch} statusFilter={statusFilter} setStatusFilter={setStatusFilter} customerTypeFilter={customerTypeFilter} setCustomerTypeFilter={setCustomerTypeFilter} bookings={filteredBookings} refunds={refunds} menuOpen={menuOpen} setMenuOpen={setMenuOpen} onConfirm={setConfirmBooking} onReject={setRejectBooking} onRemarks={setRemarksBooking} onReceipt={setReceiptBooking} onReschedule={setRescheduleBooking} onProof={setProofBooking} onRefund={setRefundBooking} onDelete={setDeleteBooking} onCustomRange={() => setCustomRangeOpen(true)} />
         ) : view === 'open-plays' ? (
           <OpenPlaysView liveOpenPlay={liveOpenPlay} onSetLive={(session) => setLiveOpenPlay(session)} />
         ) : view === 'courts' ? (
-          <CourtsView bookings={bookingRows} />
+          <CourtsView bookings={bookingRows} refunds={refunds} />
         ) : view === 'loyalty' ? (
           <LoyaltyView bookings={bookingRows} />
         ) : (
@@ -572,6 +689,8 @@ function App() {
       {receiptBooking && <ReceiptModal booking={receiptBooking} onClose={() => setReceiptBooking(null)} />}
       {rescheduleBooking && <RescheduleModal booking={rescheduleBooking} onClose={() => setRescheduleBooking(null)} onSave={(date, dateLabel, time, startAt, endAt) => { void handleRescheduleBooking(rescheduleBooking, date, dateLabel, time, startAt, endAt); }} />}
       {proofBooking && <ProofModal booking={proofBooking} onClose={() => setProofBooking(null)} />}
+      {refundBooking && <RefundProofModal booking={refundBooking} refund={refunds[refundBooking.reference]} onClose={() => setRefundBooking(null)} onSave={(amount, note, file) => handleSaveRefundProof(refundBooking, amount, note, file)} />}
+      {deleteBooking && <DeleteBookingModal booking={deleteBooking} refund={refunds[deleteBooking.reference]} onKeep={() => setDeleteBooking(null)} onDelete={() => handleDeleteBooking(deleteBooking)} />}
       {courtModalOpen && <CourtModal onClose={() => setCourtModalOpen(false)} />}
       {customRangeOpen && <CustomRangeModal initialRange={customDateRange} onClose={() => setCustomRangeOpen(false)} onApply={(selectedRange) => { setCustomDateRange(selectedRange); setRange('Custom range'); setCustomRangeOpen(false); }} />}
       {liveOpenPlay && <LiveOpenPlayModal session={liveOpenPlay} onClose={() => setLiveOpenPlay(null)} onManageRoster={() => { setLiveOpenPlay(null); setView('open-plays'); }} />}
@@ -589,7 +708,7 @@ function BookingLink({ onCopy, copied }: { onCopy: () => void; copied: boolean }
   return <div className="booking-link"><div className="link-icon"><Link2 size={17} /></div><div><small>BOOKING LINK</small><strong>matchpoint.cc/court/court</strong></div><button onClick={onCopy}><Copy size={15} />{copied ? 'Copied' : 'Copy'}</button><button className="link-external" aria-label="Open booking link" onClick={() => window.open('/court/court', '_blank', 'noopener,noreferrer')}><ExternalLink size={16} /></button></div>;
 }
 
-function HomeView({ range, customDateRange, setRange, onCopy, copied, onAction, onReviewPending, onAddCourt, onManageCourts, onCustomRange, bookings }: { range: DateRangeLabel; customDateRange: CustomDateRange | null; setRange: (value: DateRangeLabel) => void; onCopy: () => void; copied: boolean; onAction: (view?: View) => void; onReviewPending: () => void; onAddCourt: () => void; onManageCourts: () => void; onCustomRange: () => void; bookings: Booking[] }) {
+function HomeView({ range, customDateRange, setRange, onCopy, copied, onAction, onReviewPending, onAddCourt, onManageCourts, onCustomRange, bookings, refunds }: { range: DateRangeLabel; customDateRange: CustomDateRange | null; setRange: (value: DateRangeLabel) => void; onCopy: () => void; copied: boolean; onAction: (view?: View) => void; onReviewPending: () => void; onAddCourt: () => void; onManageCourts: () => void; onCustomRange: () => void; bookings: Booking[]; refunds: Record<string, BookingRefund> }) {
   const [now, setNow] = useState(() => new Date());
   const [typedGreeting, setTypedGreeting] = useState('');
   const [dashboardCourts, setDashboardCourts] = useState(readDashboardCourts);
@@ -682,21 +801,26 @@ function HomeView({ range, customDateRange, setRange, onCopy, copied, onAction, 
   return <>
     <section className="hero-row"><div><div className="eyebrow"><span /> {venueName.toUpperCase()} · {dateLabel}</div><h1 className="typewriter-greeting">{typedGreeting}<span className="typewriter-caret" /></h1></div></section>
     <div className="toolbar-row"><DateFilters range={range} setRange={setRange} onCustomRange={onCustomRange} /><BookingLink onCopy={onCopy} copied={copied} /></div>
-    <section className="dashboard-grid"><RevenueCard bookings={bookings} onAction={() => onAction('bookings')} /><CourtTimeline bookings={bookings} /></section>
+    <section className="dashboard-grid"><RevenueCard bookings={bookings} refunds={refunds} onAction={() => onAction('bookings')} /><CourtTimeline bookings={bookings} /></section>
     <div className="quick-actions"><ActionCard icon={Plus} label="Add court" onClick={onAddCourt} /><ActionCard icon={Grid2X2} label="Manage courts" onClick={onManageCourts} /><ActionCard icon={Eye} label="View bookings" onClick={() => onAction('bookings')} /><ActionCard icon={ClipboardList} label="Review pending" onClick={onReviewPending} /></div>
     <section className="stats-grid"><StatCard label="BOOKINGS" value={String(activeSelectedBookings.length)} detail={rangeDetail} icon={Ticket} /><StatCard label="CUSTOMERS" value={String(customerCount)} detail={rangeDetail} icon={Users} /><StatCard label="OCCUPANCY" value={occupancy ? `${occupancy.percentage}%` : '—'} detail={occupancy ? `${occupancy.reservedSlots} / ${occupancy.totalSlots} reserved slots` : 'Pick a date range'} icon={CircleHelp} /><button className="review-card" onClick={onReviewPending}><small>NEEDS REVIEW</small><strong>Approve or decline</strong><ArrowRight size={18} /></button></section>
   </>;
 }
 
-function RevenueCard({ bookings, onAction }: { bookings: Booking[]; onAction: () => void }) {
-  const total = bookings.filter((booking) => booking.status === 'Confirmed')
-    .reduce((sum, booking) => sum + getBookingTotalAmount(booking), 0);
-  const upcoming = bookings.filter((booking) => booking.status === 'Pending')
-    .reduce((sum, booking) => sum + getBookingTotalAmount(booking), 0);
-  const consumed = bookings.filter((booking) => booking.status === 'Confirmed')
-    .reduce((sum, booking) => sum + getBookingTotalAmount(booking), 0);
-  const format = (amount: number) => `₱${amount.toLocaleString('en-PH', { minimumFractionDigits: 2 })}`;
-  return <div className="revenue-card"><div className="eyebrow"><span /> REVENUE · ALL DATES</div><strong>{format(total)}</strong><div className="revenue-line" /><div className="revenue-split"><div><small><span /> Consumed</small><b>{format(consumed)}</b></div><div><small><span className="orange-dot" /> Upcoming</small><b>{format(upcoming)}</b></div></div><button className="view-all" onClick={onAction}>View all bookings <ArrowRight size={15} /></button></div>;
+function RevenueCard({ bookings, refunds, onAction }: { bookings: Booking[]; refunds: Record<string, BookingRefund>; onAction: () => void }) {
+  const totals = getRevenueTotals(bookings, refunds);
+  return <div className="revenue-card">
+    <div className="eyebrow"><span /> NET REVENUE · ALL DATES</div>
+    <strong>{formatCurrency(totals.net)}</strong>
+    <div className="revenue-line" />
+    <div className="revenue-split three">
+      <div><small><span /> Collected</small><b>{formatCurrency(totals.collected)}</b></div>
+      <div><small><span className="refund-dot" /> Refunded</small><b>−{formatCurrency(totals.refunded)}</b></div>
+      <div><small><span className="orange-dot" /> Upcoming</small><b>{formatCurrency(totals.upcoming)}</b></div>
+    </div>
+    {totals.pendingRefundCount > 0 && <small className="revenue-refund-alert">{totals.pendingRefundCount} refund request{totals.pendingRefundCount === 1 ? '' : 's'} waiting · {formatCurrency(totals.pendingRefunds)}</small>}
+    <button className="view-all" onClick={onAction}>View all bookings <ArrowRight size={15} /></button>
+  </div>;
 }
 
 function CourtTimeline({ bookings }: { bookings: Booking[] }) {
@@ -721,18 +845,33 @@ function CourtTimeline({ bookings }: { bookings: Booking[] }) {
 function ActionCard({ icon: Icon, label, onClick }: { icon: typeof Plus; label: string; onClick: () => void }) { return <button className="action-card" onClick={onClick}><span><Icon size={18} /></span><strong>{label}</strong><ChevronRight size={15} /></button>; }
 function StatCard({ label, value, detail, icon: Icon }: { label: string; value: string; detail: string; icon: typeof Ticket }) { return <div className="stat-card"><small><Icon size={14} /> {label}</small><strong>{value}</strong><span>{detail}</span></div>; }
 
-function BookingsView({ range, setRange, search, setSearch, statusFilter, setStatusFilter, customerTypeFilter, setCustomerTypeFilter, bookings: rows, menuOpen, setMenuOpen, onConfirm, onReject, onRemarks, onReceipt, onReschedule, onProof, onCustomRange }: { range: DateRangeLabel; setRange: (value: DateRangeLabel) => void; search: string; setSearch: (value: string) => void; statusFilter: 'All' | Status; setStatusFilter: (value: 'All' | Status) => void; customerTypeFilter: 'All' | CustomerType; setCustomerTypeFilter: (value: 'All' | CustomerType) => void; bookings: Booking[]; menuOpen: string | null; setMenuOpen: (value: string | null) => void; onConfirm: (booking: Booking) => void; onReject: (booking: Booking) => void; onRemarks: (booking: Booking) => void; onReceipt: (booking: Booking) => void; onReschedule: (booking: Booking) => void; onProof: (booking: Booking) => void; onCustomRange: () => void }) {
+function BookingsView({ range, setRange, search, setSearch, statusFilter, setStatusFilter, customerTypeFilter, setCustomerTypeFilter, bookings: rows, refunds, menuOpen, setMenuOpen, onConfirm, onReject, onRemarks, onReceipt, onReschedule, onProof, onRefund, onDelete, onCustomRange }: { range: DateRangeLabel; setRange: (value: DateRangeLabel) => void; search: string; setSearch: (value: string) => void; statusFilter: StatusFilter; setStatusFilter: (value: StatusFilter) => void; customerTypeFilter: 'All' | CustomerType; setCustomerTypeFilter: (value: 'All' | CustomerType) => void; bookings: Booking[]; refunds: Record<string, BookingRefund>; menuOpen: string | null; setMenuOpen: (value: string | null) => void; onConfirm: (booking: Booking) => void; onReject: (booking: Booking) => void; onRemarks: (booking: Booking) => void; onReceipt: (booking: Booking) => void; onReschedule: (booking: Booking) => void; onProof: (booking: Booking) => void; onRefund: (booking: Booking) => void; onDelete: (booking: Booking) => void; onCustomRange: () => void }) {
   const [viewMode, setViewMode] = useState<'Table' | 'Day' | 'Week'>('Table');
   const confirmed = rows.filter((booking) => booking.status === 'Confirmed').length;
   const totalBookings = rows.length;
   const cancelled = rows.filter((booking) => booking.status === 'Cancelled').length;
   const pending = rows.filter((booking) => booking.status === 'Pending').length;
-  const revenue = rows.filter((booking) => booking.status === 'Confirmed').reduce((sum, booking) => sum + getBookingTotalAmount(booking), 0);
+  const totals = getRevenueTotals(rows, refunds);
   const percent = (count: number) => totalBookings === 0 ? '0% of total' : `${Math.round((count / totalBookings) * 100)}% of total`;
-  return <><section className="bookings-heading"><div><div className="eyebrow">MATCH POINT · RESERVATIONS</div><h1>Bookings</h1><p>Manage reservations and confirm payments.</p></div><div className="view-toggle">{(['Table', 'Day', 'Week'] as const).map((mode) => <button key={mode} className={viewMode === mode ? 'selected' : ''} onClick={() => setViewMode(mode)}>{mode}</button>)}</div></section><DateFilters range={range} setRange={setRange} onCustomRange={onCustomRange} /><div className="booking-summary"><SummaryCard label="TOTAL CONFIRMED" value={String(confirmed)} detail="Confirmed bookings only" color="green" /><SummaryCard label="CANCELLED" value={String(cancelled)} detail={percent(cancelled)} color="red" /><SummaryCard label="PENDING" value={String(pending)} detail={percent(pending)} color="orange" /><SummaryCard label="REVENUE" value={`₱${revenue.toLocaleString('en-PH', { minimumFractionDigits: 2 })}`} detail="Confirmed bookings only" color="purple" /></div><div className="table-tools"><div className="table-filter-group"><div className="status-select"><Filter size={15} /><select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as 'All' | Status)}><option value="All">Status · All</option><option value="Pending">Pending</option><option value="Confirmed">Confirmed</option><option value="Cancelled">Cancelled</option></select><ChevronDown size={14} /></div><div className="status-select customer-filter"><Users size={15} /><select value={customerTypeFilter} onChange={(event) => setCustomerTypeFilter(event.target.value as 'All' | CustomerType)}><option value="All">Customer · All</option><option value="Member">Member</option><option value="Regular">Regular</option></select><ChevronDown size={14} /></div></div><label className="search-box"><Search size={16} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search bookings..." /></label></div>{viewMode === 'Table' ? <div className="table-wrap"><table><thead><tr><th>REF</th><th>CUSTOMER</th><th>COURT</th><th>DATE</th><th>TIME</th><th>AMOUNT</th><th>STATUS</th><th /></tr></thead><tbody>{rows.map((booking) => <BookingRow key={booking.reference} booking={booking} menuOpen={menuOpen} setMenuOpen={setMenuOpen} onConfirm={onConfirm} onReject={onReject} onRemarks={onRemarks} onReceipt={onReceipt} onReschedule={onReschedule} onProof={onProof} />)}</tbody></table>{rows.length === 0 && <div className="empty-state">No bookings match your filters.</div>}</div> : <div className="booking-calendar-view"><div className="booking-calendar-heading"><strong>{viewMode} view - bookings in the selected date range</strong><span>{rows.length} bookings</span></div>{rows.map((booking) => <button className="booking-calendar-card" key={booking.reference} onClick={() => onProof(booking)}><span>{booking.time}</span><strong>{booking.customer}</strong><small>{booking.court} · {booking.status}</small><b>{booking.amount}</b></button>)}{rows.length === 0 && <div className="empty-state">No bookings match your filters.</div>}</div>}<div className="table-footer">Showing 1–{rows.length} of {rows.length} entries ({rows.length} bookings)</div></>;
+  return <>
+    <section className="bookings-heading"><div><div className="eyebrow">MATCH POINT · RESERVATIONS</div><h1>Bookings</h1><p>Manage reservations, confirm payments, and send refunds.</p></div><div className="view-toggle">{(['Table', 'Day', 'Week'] as const).map((mode) => <button key={mode} className={viewMode === mode ? 'selected' : ''} onClick={() => setViewMode(mode)}>{mode}</button>)}</div></section>
+    <DateFilters range={range} setRange={setRange} onCustomRange={onCustomRange} />
+    <div className="booking-summary">
+      <SummaryCard label="TOTAL CONFIRMED" value={String(confirmed)} detail="Confirmed bookings only" color="green" />
+      <SummaryCard label="CANCELLED" value={String(cancelled)} detail={percent(cancelled)} color="red" />
+      <SummaryCard label="PENDING" value={String(pending)} detail={percent(pending)} color="orange" />
+      <SummaryCard label="REFUNDED" value={formatCurrency(totals.refunded)} detail={totals.pendingRefundCount ? `${totals.pendingRefundCount} refund request${totals.pendingRefundCount === 1 ? '' : 's'} waiting` : 'No refund requests waiting'} color="red" />
+      <SummaryCard label="NET REVENUE" value={formatCurrency(totals.net)} detail="Collected minus refunds" color="purple" />
+    </div>
+    <div className="table-tools"><div className="table-filter-group"><div className="status-select"><Filter size={15} /><select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as StatusFilter)}><option value="All">Status · All</option><option value="Pending">Pending</option><option value="Confirmed">Confirmed</option><option value="Cancelled">Cancelled</option><option value="RefundRequested">Refund requested</option><option value="Refunded">Refunded</option></select><ChevronDown size={14} /></div><div className="status-select customer-filter"><Users size={15} /><select value={customerTypeFilter} onChange={(event) => setCustomerTypeFilter(event.target.value as 'All' | CustomerType)}><option value="All">Customer · All</option><option value="Member">Member</option><option value="Regular">Regular</option></select><ChevronDown size={14} /></div></div><label className="search-box"><Search size={16} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search bookings..." /></label></div>
+    {viewMode === 'Table'
+      ? <div className="table-wrap"><table><thead><tr><th>REF</th><th>CUSTOMER</th><th>COURT</th><th>DATE</th><th>TIME</th><th>AMOUNT</th><th>STATUS</th><th /></tr></thead><tbody>{rows.map((booking) => <BookingRow key={booking.reference} booking={booking} refund={refunds[booking.reference]} menuOpen={menuOpen} setMenuOpen={setMenuOpen} onConfirm={onConfirm} onReject={onReject} onRemarks={onRemarks} onReceipt={onReceipt} onReschedule={onReschedule} onProof={onProof} onRefund={onRefund} onDelete={onDelete} />)}</tbody></table>{rows.length === 0 && <div className="empty-state">No bookings match your filters.</div>}</div>
+      : <div className="booking-calendar-view"><div className="booking-calendar-heading"><strong>{viewMode} view - bookings in the selected date range</strong><span>{rows.length} bookings</span></div>{rows.map((booking) => <button className="booking-calendar-card" key={booking.reference} onClick={() => onProof(booking)}><span>{booking.time}</span><strong>{booking.customer}</strong><small>{booking.court} · {booking.status}</small><b>{booking.amount}</b></button>)}{rows.length === 0 && <div className="empty-state">No bookings match your filters.</div>}</div>}
+    <div className="table-footer">Showing 1–{rows.length} of {rows.length} entries ({rows.length} bookings)</div>
+  </>;
 }
-function SummaryCard({ label, value, detail, color }: { label: string; value: string; detail: string; color: string }) { return <div className="summary-card"><small className={color}><i /> {label}</small><strong>{value}</strong><span>{detail}</span></div>; }
-function BookingRow({ booking, menuOpen, setMenuOpen, onConfirm, onReject, onRemarks, onReceipt, onReschedule, onProof }: { booking: Booking; menuOpen: string | null; setMenuOpen: (value: string | null) => void; onConfirm: (booking: Booking) => void; onReject: (booking: Booking) => void; onRemarks: (booking: Booking) => void; onReceipt: (booking: Booking) => void; onReschedule: (booking: Booking) => void; onProof: (booking: Booking) => void }) {
+
+function BookingRow({ booking, refund, menuOpen, setMenuOpen, onConfirm, onReject, onRemarks, onReceipt, onReschedule, onProof, onRefund, onDelete }: { booking: Booking; refund?: BookingRefund; menuOpen: string | null; setMenuOpen: (value: string | null) => void; onConfirm: (booking: Booking) => void; onReject: (booking: Booking) => void; onRemarks: (booking: Booking) => void; onReceipt: (booking: Booking) => void; onReschedule: (booking: Booking) => void; onProof: (booking: Booking) => void; onRefund: (booking: Booking) => void; onDelete: (booking: Booking) => void }) {
   const courtAmount = getBookingCourtAmount(booking);
   const fee = getConvenienceFee(booking.time, booking);
   const total = courtAmount + (fee.payer === 'player' ? fee.amount : 0);
@@ -740,9 +879,47 @@ function BookingRow({ booking, menuOpen, setMenuOpen, onConfirm, onReject, onRem
     && (booking.paymentStatus === 'AwaitingApproval' || booking.paymentStatus === 'PaymentExpired');
   const paymentSubmitted = booking.paymentStatus === 'PaymentSubmitted';
   const canRejectRequest = !booking.paymentAttemptId || booking.paymentStatus !== 'PaymentPending';
-  return <tr><td data-label="Reference"><strong className="reference">{booking.reference}</strong><small>{formatBookingCreatedAt(booking.createdAt)}</small><small>{booking.paymentAttemptId ? `Payment: ${booking.paymentStatus || 'Awaiting approval'}` : `${fee.payer === 'player' ? '+' : 'Venue covers'} ₱${fee.amount} convenience fee${fee.plan === 'per3Hours' ? ` (${fee.blocks} × 3h)` : ''}`}</small><div className="row-total"><small>TOTAL</small><b>{formatCurrency(total)}</b></div></td><td data-label="Customer"><div className="customer"><span>{booking.initials}</span><div><strong>{booking.customer}</strong><span className={`customer-type ${booking.customerType.toLowerCase()}`}>{booking.customerType}</span><small>{booking.email}</small>{booking.phone && <small>{booking.phone}</small>}{booking.notes && <small>Note: {booking.notes}</small>}{(booking.proofImage || !booking.paymentAttemptId) && <button className="proof-button" onClick={() => onProof(booking)}><ShieldCheck size={12} /> {booking.proofImage ? 'View payment proof' : 'View payment'}</button>}</div></div></td><td data-label="Court">{booking.court}</td><td data-label="Date"><CalendarDays size={14} /> {booking.date}</td><td data-label="Time">{booking.time}<small>{booking.duration}</small></td><td data-label="Amount"><strong>{formatCurrency(courtAmount)}</strong></td><td data-label="Status"><span className={`status ${booking.status.toLowerCase()}`}><i /> {booking.status.toUpperCase()}</span>{booking.refundStatus && booking.refundStatus !== 'none' && <small className="refund-state">Refund {booking.refundStatus.replace(/_/g, ' ')}</small>}</td><td className="row-menu"><button aria-label={`Actions for booking ${booking.reference}`} onClick={() => setMenuOpen(menuOpen === booking.reference ? null : booking.reference)}><MoreHorizontal size={17} /></button>{menuOpen === booking.reference && <div className="context-menu">{!booking.paymentAttemptId && <><button onClick={() => onRemarks(booking)}><ClipboardList size={15} /> Add remarks</button><button onClick={() => onReceipt(booking)}><WalletCards size={15} /> Show receipt</button><button onClick={() => onReschedule(booking)}><CalendarDays size={15} /> Reschedule</button></>}{canApproveRequest && <button className="confirm" onClick={() => onConfirm(booking)}><Check size={15} /> Approve &amp; send payment details</button>}{paymentSubmitted && <button className="confirm" onClick={() => onConfirm(booking)}><Check size={15} /> Verify payment</button>}{!booking.paymentAttemptId && booking.status === 'Pending' && <button className="confirm" onClick={() => onConfirm(booking)}><Check size={15} /> Confirm booking</button>}{booking.status !== 'Cancelled' && canRejectRequest && <button className="reject" onClick={() => onReject(booking)}><X size={15} /> {paymentSubmitted ? 'Return proof for correction' : booking.paymentAttemptId ? 'Reject request' : 'Reject booking'}</button>}</div>}</td></tr>;
-}
+  const isClosed = booking.status === 'Cancelled';
+  const refundRequested = refund?.status === 'requested';
+  const refunded = refund?.status === 'refunded';
+  const runAction = (action: (target: Booking) => void) => {
+    setMenuOpen(null);
+    action(booking);
+  };
 
+  return <tr>
+    <td data-label="Reference"><strong className="reference">{booking.reference}</strong><small>{formatBookingCreatedAt(booking.createdAt)}</small><small>{booking.paymentAttemptId ? `Payment: ${booking.paymentStatus || 'Awaiting approval'}` : `${fee.payer === 'player' ? '+' : 'Venue covers'} ₱${fee.amount} convenience fee${fee.plan === 'per3Hours' ? ` (${fee.blocks} × 3h)` : ''}`}</small>{booking.remarks && <small className="booking-remark">Remark: {booking.remarks}</small>}{booking.conflict === 'reserved' && <small className="booking-conflict">⚠ This time is already reserved. Approving will fail.</small>}
+{booking.conflict === 'earlier' && <small className="booking-conflict">⚠ An earlier request for this time is waiting. Handle that one first.</small>}
+{booking.conflict === 'first' && <small className="booking-conflict">First in line. Later requests exist for this time.</small>}<div className="row-total"><small>TOTAL</small><b>{formatCurrency(total)}</b></div></td>
+    <td data-label="Customer"><div className="customer"><span>{booking.initials}</span><div><strong>{booking.customer}</strong><span className={`customer-type ${booking.customerType.toLowerCase()}`}>{booking.customerType}</span><small>{booking.email}</small>{booking.phone && <small>{booking.phone}</small>}{booking.notes && <small>Note: {booking.notes}</small>}{(booking.proofImage || !booking.paymentAttemptId) && <button className="proof-button" onClick={() => onProof(booking)}><ShieldCheck size={12} /> {booking.proofImage ? 'View payment proof' : 'View payment'}</button>}</div></div></td>
+    <td data-label="Court">{booking.court}</td>
+    <td data-label="Date"><CalendarDays size={14} /> {booking.date}</td>
+    <td data-label="Time">{booking.time}<small>{booking.duration}</small></td>
+    <td data-label="Amount"><strong>{formatCurrency(courtAmount)}</strong></td>
+    <td data-label="Status">
+      <span className={`status ${booking.status.toLowerCase()}`}><i /> {booking.status.toUpperCase()}</span>
+      {refundRequested && <span className="refund-badge requested">REFUND REQUESTED</span>}
+      {refunded && <span className="refund-badge refunded">REFUNDED · {formatCurrency(refund?.amount ?? total)}</span>}
+      {refund?.reason && <small>Reason: {refund.reason}</small>}
+      {!refund && booking.refundStatus && booking.refundStatus !== 'none' && <small className="refund-state">Refund {booking.refundStatus.replace(/_/g, ' ')}</small>}
+    </td>
+    <td className="row-menu">
+      <button aria-label={`Actions for booking ${booking.reference}`} onClick={() => setMenuOpen(menuOpen === booking.reference ? null : booking.reference)}><MoreHorizontal size={17} /></button>
+      {menuOpen === booking.reference && <div className="context-menu">
+        <button onClick={() => runAction(onReceipt)}><WalletCards size={15} /> Show receipt</button>
+        <button onClick={() => runAction(onRemarks)}><ClipboardList size={15} /> Add remarks</button>
+        {!booking.paymentAttemptId && !isClosed && <button onClick={() => runAction(onReschedule)}><CalendarDays size={15} /> Reschedule</button>}
+        {canApproveRequest && <button className="confirm" onClick={() => onConfirm(booking)}><Check size={15} /> Approve &amp; send payment details</button>}
+        {paymentSubmitted && <button className="confirm" onClick={() => onConfirm(booking)}><Check size={15} /> Verify payment</button>}
+        {!booking.paymentAttemptId && booking.status === 'Pending' && <button className="confirm" onClick={() => onConfirm(booking)}><Check size={15} /> Confirm booking</button>}
+        {!isClosed && canRejectRequest && <button className="reject" onClick={() => onReject(booking)}><X size={15} /> {paymentSubmitted ? 'Return proof for correction' : booking.paymentAttemptId ? 'Reject request' : 'Reject booking'}</button>}
+        {isClosed && <button className={refundRequested ? 'confirm' : undefined} onClick={() => runAction(onRefund)}>{refunded ? <><ShieldCheck size={15} /> View refund proof</> : <><Upload size={15} /> {refundRequested ? 'Send refund proof' : 'Upload refund proof'}</>}</button>}
+        {isClosed && !refundRequested && <button className="reject" onClick={() => runAction(onDelete)}><Trash2 size={15} /> Delete booking</button>}
+      </div>}
+    </td>
+  </tr>;
+}
+function SummaryCard({ label, value, detail, color }: { label: string; value: string; detail: string; color: string }) { return <div className="summary-card"><small className={color}><i /> {label}</small><strong>{value}</strong><span>{detail}</span></div>; }
 function ConfirmBookingModal({ booking, onKeep, onConfirm }: { booking: Booking; onKeep: () => void; onConfirm: () => void }) {
   const [paymentVerified, setPaymentVerified] = useState(false);
   const payMongoVerified = booking.paymentStatus === 'Paid' && /paymongo/i.test(booking.paymentMethod || '');
@@ -814,6 +991,23 @@ function ReceiptModal({ booking, onClose }: { booking: Booking; onClose: () => v
   return <div className="modal-backdrop"><div className="action-modal"><button className="modal-close" onClick={onClose}><X size={17} /></button><h2>Booking receipt</h2><div className="receipt-details"><span><b>{booking.reference}</b><em>{booking.status}</em></span><span>Customer<b>{booking.customer}</b></span><span>Customer type<b>{booking.customerType}</b></span><span>Court<b>{booking.court}</b></span><span>Schedule<b>{booking.date}, {booking.time}</b></span><span>Amount<b>{booking.amount}</b></span><span>{feeLabel}<b>{feeValue}</b></span><span>Payment status<b>{booking.paymentStatus || 'Not recorded'}</b></span><span>Refund status<b>{booking.refundStatus || 'Not applicable'}</b></span></div><button className="confirm-button receipt-download" onClick={downloadReceipt}>Download receipt</button></div></div>;
 }
 
+function ProofModal({ booking, onClose }: { booking: Booking; onClose: () => void }) {
+  return <div className="modal-backdrop" onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <div className="action-modal proof-modal">
+      <button className="modal-close" onClick={onClose} aria-label="Close"><X size={17} /></button>
+      <h2>Payment proof</h2>
+      <p>{booking.reference} · {booking.customer}</p>
+      <p>Payment method: {booking.paymentMethod || 'Not provided'}</p>
+      <p>Transfer reference: {booking.paymentReference || 'Not provided'}</p>
+      <p>Check that the transfer arrived in the venue account; the screenshot alone does not confirm payment.</p>
+      {booking.proofImage
+        ? <div className="proof-preview"><img src={booking.proofImage} alt={`Payment proof for ${booking.reference}`} /><span>{booking.amount} · {booking.paymentMethod || 'Payment'}</span></div>
+        : <p>No payment proof image was uploaded for this booking.</p>}
+      <button className="confirm-button" onClick={onClose}>Done</button>
+    </div>
+  </div>;
+}
+
 function RescheduleModal({ booking, onClose, onSave }: { booking: Booking; onClose: () => void; onSave: (date: string, dateLabel: string, time: string, startAt: string, endAt: string) => void }) {
   const [startText, endText] = booking.time.split(/\s+[–-]\s+/);
   const toTimeInput = (value: string) => {
@@ -844,11 +1038,114 @@ function RescheduleModal({ booking, onClose, onSave }: { booking: Booking; onClo
   }}>Save schedule</button></div></div></div>;
 }
 
-function ProofModal({ booking, onClose }: { booking: Booking; onClose: () => void }) {
-  const isPayMongoPayment = booking.paymentStatus === 'Paid' && /paymongo/i.test(booking.paymentMethod || '');
-  return <div className="modal-backdrop"><div className="action-modal proof-modal"><button className="modal-close" onClick={onClose}><X size={17} /></button><h2>Payment details</h2><p>{booking.reference}</p><p>Payment method: {booking.paymentMethod || 'Not provided'}</p><p>Payment reference: {booking.paymentReference || 'Not provided'}</p><p>{isPayMongoPayment
-    ? 'PayMongo confirmed the payment and exact amount for this booking.'
-    : 'This is a manual payment. Verify the reference and amount in the official payment account; an image cannot prove receipt.'}</p><div className="proof-preview">{booking.proofImage ? <img src={booking.proofImage} alt={`Payment proof submitted by ${booking.customer}`} /> : <><ShieldCheck size={38} /><strong>{isPayMongoPayment ? 'GCash payment verified by PayMongo' : 'No payment screenshot available'}</strong></>}<span>{booking.customer} · {booking.amount} · {booking.refundStatus ? `Refund ${booking.refundStatus}` : booking.paymentStatus || 'Payment unverified'}</span></div><button className="confirm-button" onClick={onClose}>Done</button></div></div>;
+function RefundProofModal({ booking, refund, onClose, onSave }: { booking: Booking; refund?: BookingRefund; onClose: () => void; onSave: (amount: number, note: string, file: File | null) => Promise<void> }) {
+  const total = getBookingTotalAmount(booking);
+  const [amount, setAmount] = useState(() => (refund?.amount ?? total).toFixed(2));
+  const [note, setNote] = useState(refund?.adminNote || '');
+  const [file, setFile] = useState<File | null>(null);
+  const [preview, setPreview] = useState('');
+  const [savedProofUrl, setSavedProofUrl] = useState('');
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const proofPath = refund?.proofPath;
+  const isRefunded = refund?.status === 'refunded';
+
+  useEffect(() => {
+    const client = supabase;
+    if (!proofPath || !client) return undefined;
+    let active = true;
+    getRefundProofUrl(client, proofPath)
+      .then((url) => { if (active) setSavedProofUrl(url); })
+      .catch((loadError: unknown) => {
+        console.error('Unable to load the saved refund proof.', loadError);
+        if (active) setError('The saved refund photo could not be loaded.');
+      });
+    return () => { active = false; };
+  }, [proofPath]);
+
+  useEffect(() => {
+    if (!file) {
+      setPreview('');
+      return undefined;
+    }
+    const url = URL.createObjectURL(file);
+    setPreview(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
+
+  const chooseFile = (selected?: File) => {
+    setError('');
+    if (!selected) return;
+    const problem = validateRefundProofFile(selected);
+    if (problem) {
+      setError(problem);
+      return;
+    }
+    setFile(selected);
+  };
+
+  const numericAmount = Number(amount);
+  const amountValid = Number.isFinite(numericAmount) && numericAmount > 0;
+  const canSave = amountValid && Boolean(file || proofPath) && !saving;
+
+  const submit = async () => {
+    if (!canSave) return;
+    setSaving(true);
+    setError('');
+    try {
+      await onSave(numericAmount, note, file);
+    } catch (saveError) {
+      console.error('Unable to save the refund proof.', saveError);
+      setError(saveError instanceof Error ? saveError.message : 'The refund could not be saved.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return <div className="modal-backdrop"><div className="action-modal refund-modal" role="dialog" aria-modal="true" aria-labelledby="refund-modal-title">
+    <button className="modal-close" onClick={onClose} aria-label="Close"><X size={17} /></button>
+    <h2 id="refund-modal-title">{isRefunded ? 'Refund proof' : 'Send refund proof'}</h2>
+    <p>{booking.reference} · {booking.customer} · Booking total {formatCurrency(total)}</p>
+    {refund?.status === 'requested' && <div className="refund-warning"><strong>The customer requested a refund</strong>{refund.requestedAt && <span> on {new Date(refund.requestedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}</span>}{refund.reason && <p>“{refund.reason}”</p>}</div>}
+    <p className="refund-note">Send the money back manually through your GCash or bank account first, then upload a screenshot of the completed transfer. The customer will see this photo in My Bookings, and the amount is deducted from your revenue.</p>
+    <label className="action-field">Amount refunded (₱)<input type="number" min="0.01" step="0.01" value={amount} onChange={(event) => setAmount(event.target.value)} /></label>
+    {amountValid && numericAmount > total && <small className="refund-note">This is more than the booking total.</small>}
+    <label className="court-photo-upload"><Upload size={15} /><span>{file || proofPath ? 'Replace refund photo' : 'Upload refund photo'}</span><input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => chooseFile(event.target.files?.[0])} /></label>
+    {(preview || savedProofUrl) && <div className="proof-preview"><img src={preview || savedProofUrl} alt={`Refund proof for ${booking.reference}`} />{refund?.refundedAt && !preview && <span>Refunded {new Date(refund.refundedAt).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' })}</span>}</div>}
+    <label className="action-field">Note to customer (optional)<textarea value={note} maxLength={500} onChange={(event) => setNote(event.target.value)} placeholder="e.g. Refunded via GCash, ref. 1234567890" /></label>
+    {error && <p className="modal-error" role="alert">{error}</p>}
+    <div className="confirm-actions"><button className="keep-button" onClick={onClose}>Cancel</button><button className="confirm-button" disabled={!canSave} onClick={() => { void submit(); }}>{saving ? 'Saving…' : isRefunded ? 'Update refund' : 'Save & mark refunded'}</button></div>
+  </div></div>;
+}
+
+function DeleteBookingModal({ booking, refund, onKeep, onDelete }: { booking: Booking; refund?: BookingRefund; onKeep: () => void; onDelete: () => Promise<void> }) {
+  const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState('');
+  const paidWithoutRefund = booking.paymentStatus === 'Paid' && refund?.status !== 'refunded';
+  const confirmDelete = async () => {
+    setDeleting(true);
+    setError('');
+    try {
+      await onDelete();
+    } catch (deleteError) {
+      console.error('Unable to delete the booking.', deleteError);
+      setError(deleteError instanceof Error ? deleteError.message : 'The booking could not be deleted.');
+    } finally {
+      setDeleting(false);
+    }
+  };
+  return <div className="modal-backdrop confirm-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onKeep(); }}>
+    <div className="confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="delete-booking-title">
+      <h2 id="delete-booking-title">Delete this booking?</h2>
+      <p>{booking.reference} · {booking.customer} will be removed from your bookings list. The record is kept in the database, so your Home revenue and refund totals stay correct.</p>
+      {paidWithoutRefund && <p className="refund-warning">This booking shows a payment, but no refund has been recorded. If you sent money back, upload the refund proof first.</p>}
+      {error && <p className="modal-error" role="alert">{error}</p>}
+      <div className="confirm-actions">
+        <button className="keep-button" onClick={onKeep}>Keep</button>
+        <button className="reject-confirm-button" disabled={deleting} onClick={() => { void confirmDelete(); }}><Trash2 size={14} /> {deleting ? 'Deleting…' : 'Delete booking'}</button>
+      </div>
+    </div>
+  </div>;
 }
 
 type CourtSettings = {
@@ -983,7 +1280,7 @@ const getOccupancyMetrics = (
   };
 };
 
-function CourtsView({ bookings }: { bookings: Booking[] }) {
+function CourtsView({ bookings, refunds }: { bookings: Booking[]; refunds: Record<string, BookingRefund> }) {
   const [courts, setCourts] = useState<CourtSettings[]>(() => {
     const stored = localStorage.getItem('match-point-courts');
     if (stored) {
@@ -1072,9 +1369,7 @@ function CourtsView({ bookings }: { bookings: Booking[] }) {
       return !Number.isNaN(date.getTime()) && formatLocalDateKey(date) === todayKey;
     });
     const activeBookings = todayBookings.filter((booking) => booking.status !== 'Cancelled');
-    const revenue = todayBookings
-      .filter((booking) => booking.status === 'Confirmed')
-      .reduce((sum, booking) => sum + getBookingTotalAmount(booking), 0);
+    const revenue = getRevenueTotals(todayBookings, refunds).net;
     const publishedCourts = courts.filter((court) => court.published);
     const specialDate = findSpecialDateOverride(todayKey, closures);
     const openSlots = new Set<string>();
@@ -1112,8 +1407,7 @@ function CourtsView({ bookings }: { bookings: Booking[] }) {
       occupancy: openSlots.size ? Math.round((bookedSlots.size / openSlots.size) * 100) : 0,
       publishedCourtCount: publishedCourts.length,
     };
-  }, [bookings, courts, closures, now]);
-
+   }, [bookings, courts, closures, now, refunds]); 
   const saveCourt = async () => {
     const court = {
       name,
