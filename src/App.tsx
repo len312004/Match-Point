@@ -1819,6 +1819,9 @@ type LoyaltyProgramSettingsDraft = Omit<LoyaltyProgramSettings, 'membershipFee' 
   membershipMonths: string;
 };
 
+type PhysicalCardClaim = CustomerLoyaltyMember & { source?: string; cardNumber?: string };
+const isPhysicalCard = (member: CustomerLoyaltyMember) => (member as PhysicalCardClaim).source === 'physical_card';
+
 function LoyaltyView({ bookings }: { bookings: Booking[] }) {
   const [search, setSearch] = useState('');
   const [tab, setTab] = useState<LoyaltyTab>('All');
@@ -1826,20 +1829,24 @@ function LoyaltyView({ bookings }: { bookings: Booking[] }) {
   const [now, setNow] = useState(Date.now);
   const [applications, setApplications] = useState<CustomerLoyaltyMember[]>([]);
   const [verifiedPayments, setVerifiedPayments] = useState<string[]>([]);
+  const [cardExpiry, setCardExpiry] = useState<Record<string, string>>({});
   const [reviewError, setReviewError] = useState('');
   const [reviewNotice, setReviewNotice] = useState('');
   const [programDraft, setProgramDraft] = useState<LoyaltyProgramSettingsDraft>(() => {
-    const settings = DEFAULT_LOYALTY_PROGRAM_SETTINGS;
+  const settings = DEFAULT_LOYALTY_PROGRAM_SETTINGS;
     return { ...settings, membershipFee: String(settings.membershipFee), membershipMonths: String(settings.membershipMonths) };
   });
   const [programSettingsError, setProgramSettingsError] = useState('');
   const [programSettingsNotice, setProgramSettingsNotice] = useState('');
   const [expiryDateDraft, setExpiryDateDraft] = useState('');
   const members = useMemo(() => buildLoyaltyMembers(bookings, now, applications), [applications, bookings, now]);
+  const physicalClaims = applications.filter((application) =>
+    isPhysicalCard(application) && application.membershipStatus === 'PendingReview');
   const pendingApplications = applications.filter((application) =>
-    application.membershipStatus === 'PendingReview'
-    || application.membershipStatus === 'ApprovedForPayment'
-    || application.refundStatus === 'manual_required');
+    !isPhysicalCard(application) && (
+      application.membershipStatus === 'PendingReview'
+      || application.membershipStatus === 'ApprovedForPayment'
+      || application.refundStatus === 'manual_required'));
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 15000);
@@ -1985,7 +1992,45 @@ function LoyaltyView({ bookings }: { bookings: Booking[] }) {
       setReviewError(error instanceof Error ? error.message : 'The membership request could not be updated.');
     }
   };
-
+    const reviewPhysicalCard = async (claim: CustomerLoyaltyMember, approve: boolean) => {
+    setReviewError('');
+    setReviewNotice('');
+    if (!supabase) {
+      setReviewError('The shared Supabase database is not configured.');
+      return;
+    }
+    try {
+      const current = await loadAdminLoyaltyMemberships(supabase);
+      const target = current.find((item) => item.id === claim.id);
+      if (!target || target.membershipStatus !== 'PendingReview') {
+        throw new Error('This card claim was already reviewed.');
+      }
+      if (approve) {
+        const now = new Date();
+        const fallback = formatLocalDateKey(addLoyaltyMembershipMonths(now, LOYALTY_MEMBERSHIP_MONTHS));
+        const expiry = new Date(`${cardExpiry[claim.id] || fallback}T23:59:59.999`);
+        if (Number.isNaN(expiry.getTime()) || expiry.getTime() <= now.getTime()) {
+          throw new Error('Choose a valid-until date in the future.');
+        }
+        await updateAdminLoyaltyMembership(supabase, {
+          ...target,
+          membershipStatus: 'Active' as const,
+          startedAt: now.toISOString(),
+          validUntil: expiry.toISOString(),
+          paymentApprovedAt: now.toISOString(),
+        });
+        setReviewNotice(`${target.name}'s card was verified. The ₱50 per hour discount is now active.`);
+      } else {
+        await updateAdminLoyaltyMembership(supabase, { ...target, membershipStatus: 'Rejected' as const });
+        setReviewNotice(`${target.name}'s card claim was rejected.`);
+      }
+      setApplications(await loadAdminLoyaltyMemberships(supabase));
+      setVerifiedPayments((list) => list.filter((id) => id !== claim.id));
+    } catch (error) {
+      console.error('Unable to review the physical loyalty card.', error);
+      setReviewError(error instanceof Error ? error.message : 'The card claim could not be updated.');
+    }
+  };
   const updateMemberExpiry = async (registrationId: string) => {
     setReviewError('');
     setReviewNotice('');
@@ -2054,6 +2099,31 @@ function LoyaltyView({ bookings }: { bookings: Booking[] }) {
       {programSettingsNotice && <p className="loyalty-review-message" role="status">{programSettingsNotice}</p>}
       <small className="loyalty-review-warning">Customers pay directly using the venue&apos;s payment details after approval. Verify received funds before confirming.</small>
     </section>
+        {physicalClaims.length > 0 && <section className="loyalty-payment-review">
+      <div className="loyalty-payment-review-heading"><div><h2>Physical loyalty card claims</h2><p>Customers who already own a physical card sent a photo. Check the photo, set how long the card is valid, then verify it to start their ₱50 per hour discount.</p></div><b>{physicalClaims.length} items</b></div>
+      {physicalClaims.map((claim) => {
+        const card = claim as PhysicalCardClaim;
+        const defaultExpiry = formatLocalDateKey(addLoyaltyMembershipMonths(new Date(), LOYALTY_MEMBERSHIP_MONTHS));
+        return <article className="loyalty-payment-application" key={claim.id}>
+          <div className="loyalty-payment-applicant">
+            <strong>{claim.name}</strong>
+            <span>{claim.email || claim.phone}</span>
+            <small>Phone: {claim.phone}</small>
+            <b>{card.cardNumber ? `Card number: ${card.cardNumber}` : 'No card number given'}</b>
+            <small>Sent {claim.paymentSubmittedAt ? formatLoyaltyDate(new Date(claim.paymentSubmittedAt)) : 'date unavailable'}</small>
+          </div>
+          {claim.proofImage
+            ? <a href={claim.proofImage} target="_blank" rel="noreferrer"><img src={claim.proofImage} alt={`Loyalty card photo from ${claim.name}`} /></a>
+            : <span className="loyalty-missing-proof">Card photo could not be opened</span>}
+          <div className="loyalty-payment-actions">
+            <label className="loyalty-amount-verification">Valid until<input type="date" value={cardExpiry[claim.id] ?? defaultExpiry} onChange={(event) => setCardExpiry((current) => ({ ...current, [claim.id]: event.target.value }))} /></label>
+            <label className="loyalty-amount-verification"><input type="checkbox" checked={verifiedPayments.includes(claim.id)} onChange={(event) => setVerifiedPayments((current) => event.target.checked ? [...current, claim.id] : current.filter((id) => id !== claim.id))} /><span>I checked that the photo shows a valid Match Point loyalty card</span></label>
+            <button disabled={!verifiedPayments.includes(claim.id) || !claim.proofImage} onClick={() => { void reviewPhysicalCard(claim, true); }}>Verify card &amp; activate discount</button>
+            <button onClick={() => { void reviewPhysicalCard(claim, false); }}>Reject</button>
+          </div>
+        </article>;
+      })}
+    </section>}
     {(pendingApplications.length > 0 || reviewError || reviewNotice) && <section className="loyalty-payment-review">
       <div className="loyalty-payment-review-heading"><div><h2>Membership requests &amp; payment status</h2><p>Approve requests to share the payment instructions. Customers have 24 hours to submit proof. Direct transfers that may need a manual refund stay listed for follow-up.</p></div><b>{pendingApplications.length} items</b></div>
       {reviewError && <p className="loyalty-review-message error" role="alert">{reviewError}</p>}
@@ -2535,7 +2605,7 @@ function OpenPlaysView({ liveOpenPlay, onSetLive }: { liveOpenPlay: OpenPlaySess
     setEditingSession(null);
     setHostModalOpen(true);
   };
-  const persistOpenPlayRate = async () => {
+    const persistOpenPlayRate = async () => {
     if (!supabase) return;
     try {
       const current = await loadAdminVenueSettings(supabase);
@@ -2664,6 +2734,7 @@ function OpenPlaysView({ liveOpenPlay, onSetLive }: { liveOpenPlay: OpenPlaySess
         {courts.length ? (
           <div className="slot-grid"><div className="slot-head" style={{ gridTemplateColumns: `76px repeat(${courts.length}, minmax(78px, 1fr))` }}><span>TIME</span>{courts.map((court) => <div key={court}><span className="court-ball">⌁</span><strong>{court}</strong><small>Available slots</small></div>)}</div>{hours.map((hour) => <div className="slot-row" key={hour} style={{ gridTemplateColumns: `76px repeat(${courts.length}, minmax(78px, 1fr))` }}><div className="hour-label"><strong>{hour}</strong><small>{nextHour(hour)}</small></div>{courts.map((court) => { const slot = `${court} · ${hour.replace(' ', '')}–${nextHour(hour).replace(' ', '')}`; const isSelected = selectedSlots.includes(slot); return <button key={court} className={`slot ${isSelected ? 'selected' : ''}`} onClick={() => toggleSlot(slot)}><small>{hour.replace(' ', '')}–{nextHour(hour).replace(' ', '')}</small><strong>₱{openPlayRate}</strong><span>{isSelected ? 'Selected' : 'Open'}</span></button>; })}</div>)}</div>
         ) : <p role="status">Publish a court in Court settings before hosting an open play.</p>}
+      <div className="selection-bar inline"><div><strong>{selectedCourtCount} {selectedCourtCount === 1 ? 'COURT' : 'COURTS'} · {selectedPlayTimes.length} HR</strong>{selectedSlots.slice(0, 2).map((slot) => <span key={slot}><span className="court-ball">⌁</span>{slot.split(' · ')[0]} <em>{slot.split(' · ')[1]}</em></span>)}</div><button className="clear-selection" onClick={() => setSelectedSlots([])}>× Clear</button><button className="green-button" onClick={openHostModal} disabled={saving || !courts.length || selectedSlots.length === 0}><UserRoundPlus size={15} /> {saving ? 'Saving…' : 'Host open play'}</button></div>
       </section>
       <aside className="sessions-panel">
         <h3>YOUR SESSIONS</h3>
@@ -2675,7 +2746,7 @@ function OpenPlaysView({ liveOpenPlay, onSetLive }: { liveOpenPlay: OpenPlaySess
         {filteredSessions.length === 0 && <div className="empty-state">No open play sessions found.</div>}
       </aside>
     </div>
-    <div className="selection-bar"><div><strong>{selectedCourtCount} {selectedCourtCount === 1 ? 'COURT' : 'COURTS'} · {selectedPlayTimes.length} HR</strong>{selectedSlots.slice(0, 2).map((slot) => <span key={slot}><span className="court-ball">⌁</span>{slot.split(' · ')[0]} <em>{slot.split(' · ')[1]}</em></span>)}</div><button className="clear-selection" onClick={() => setSelectedSlots([])}>× Clear</button><button className="green-button" onClick={openHostModal} disabled={saving || !courts.length || selectedSlots.length === 0}><UserRoundPlus size={15} /> {saving ? 'Saving…' : 'Host open play'}</button></div>
+
     {hostModalOpen && <HostOpenPlayModal
       onClose={() => { setHostModalOpen(false); setEditingSession(null); }}
       onHosted={(data) => { void hostSession(data); }}

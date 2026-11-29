@@ -25,6 +25,7 @@ import {
 import CustomerLoyaltyNavLink from './CustomerLoyaltyNavLink';
 import CustomerProfileLink from './CustomerProfileLink';
 import ManualPaymentPanel from './ManualPaymentPanel';
+import PhysicalCardClaim from './PhysicalCardClaim';
 import type { PaymentMethod } from './paymentMethods';
 import {
   loadCustomerLoyaltyData,
@@ -342,7 +343,9 @@ function CustomerLoyaltyPage() {
                     ? `No payment has been taken. If approved, you will be asked to pay ₱${formatLoyaltyAmount(member.expectedPaymentAmount ?? programSettings.membershipFee)} for ${member.membershipDurationMonths ?? programSettings.membershipMonths}.`
                   : member.paymentStatus === 'Paid'
                   ? `Your exact ₱${formatLoyaltyAmount(member.expectedPaymentAmount ?? programSettings.membershipFee)} GCash payment was confirmed by PayMongo. The venue will review your membership and activate it for ${member.membershipDurationMonths ?? programSettings.membershipMonths} months.`
-                  : 'Your legacy payment request is pending manual verification by the venue.'}</p>
+                  : member.paymentStatus === 'NotRequired'
+                    ? 'The venue is checking your loyalty card photo. Your ₱50 per hour discount starts as soon as it is verified.'
+                    : 'Your legacy payment request is pending manual verification by the venue.'}</p>
                 {member.paymentReference && <small>Payment reference: <strong>{member.paymentReference}</strong></small>}
                 {member.paymentSubmittedAt && <small>Submitted: {formatDate(member.paymentSubmittedAt)}</small>}
                 {member.refundStatus === 'submitting' || member.refundStatus === 'processing'
@@ -409,6 +412,7 @@ function CustomerLoyaltyPage() {
                   : `The ₱${formatLoyaltyAmount(programSettings.membershipFee)} offer was available through ${formatDate(programSettings.promoEndDate)}. Please contact Match Point for current membership options.`}</p>
               </section>
             )}
+            {!membershipActive && member?.membershipStatus !== 'PendingReview' && <PhysicalCardClaim />}
           </section>
 
           <aside className="customer-loyalty-sidebar">

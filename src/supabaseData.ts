@@ -892,12 +892,8 @@ const signMembershipProofs = async (
 ) => Promise.all(rows.map(async (row) => {
   if (!isRecord(row.data)) throw new Error('A loyalty membership has invalid stored data.');
   const member = { ...row.data } as CustomerLoyaltyMember;
-  if (typeof member.proofImage === 'string' && !member.proofImage.startsWith('data:')) {
-    const { data, error } = await client.storage.from(PAYMENT_PROOF_BUCKET)
-      .createSignedUrl(member.proofImage, 3600);
-    throwIfError(error, 'A loyalty payment proof could not be opened');
-    if (!data) throw new Error('A loyalty payment proof could not be opened.');
-    member.proofImage = data.signedUrl;
+    if (typeof member.proofImage === 'string' && !member.proofImage.startsWith('data:')) {
+    member.proofImage = await trySignProof(client, member.proofImage);
   }
   return member;
 }));
