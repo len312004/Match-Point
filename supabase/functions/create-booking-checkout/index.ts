@@ -128,20 +128,13 @@ Deno.serve(async (request) => {
     }
 
     if (!isPaymentRequest) {
-      const { data: requestData, error: deferError } = await userClient.rpc(
-        'defer_customer_booking_for_approval',
-        { p_attempt_id: attemptData.attemptId },
-      );
-      if (deferError) return jsonResponse({ error: deferError.message }, 409, corsHeaders);
-      if (!isRecord(requestData) || typeof requestData.reference !== 'string') {
-        console.error('Booking approval request returned an invalid response.');
-        return jsonResponse({ error: 'The booking request could not be submitted.' }, 500, corsHeaders);
-      }
+      // Pay-first flow: return the new request. The customer uploads payment proof next,
+      // and the slot is released when that proof is submitted.
       return jsonResponse({
         attemptId: attemptData.attemptId,
-        requestReference: requestData.reference,
-        expectedAmountCents: requestData.expectedAmountCents,
-        status: requestData.status,
+        requestReference: attemptData.reference,
+        expectedAmountCents: attemptData.expectedAmountCents,
+        status: 'creating',
       }, 200, corsHeaders);
     }
 

@@ -150,6 +150,7 @@ type Booking = {
   remarks?: string;
   createdAt?: string;
   conflict?: 'reserved' | 'earlier' | 'first';
+  fullReject?: boolean;
 };
 
 const isBookingRecord = (value: Record<string, unknown>): value is Booking =>
@@ -309,7 +310,8 @@ const getRevenueTotals = (bookings: Booking[], refunds: Record<string, BookingRe
 
 const getRequestConflicts = (bookings: Booking[]) => {
   const result: Record<string, 'reserved' | 'earlier' | 'first'> = {};
-  const isWaiting = (booking: Booking) => booking.paymentAttemptId && booking.paymentStatus === 'AwaitingApproval';
+    const isWaiting = (booking: Booking) => booking.paymentAttemptId
+    && (booking.paymentStatus === 'AwaitingApproval' || booking.paymentStatus === 'PaymentSubmitted');
   const overlaps = (first: Booking, second: Booking) =>
     first.court === second.court
     && Boolean(first.bookingDate && first.bookingDate === second.bookingDate)
@@ -481,14 +483,15 @@ function App() {
     if (!supabase) return;
     try {
       if (booking.paymentAttemptId) {
-        if (booking.paymentStatus === 'PaymentSubmitted') {
+               if (booking.paymentStatus === 'PaymentSubmitted' && !booking.fullReject) {
+          await rejectCustomerManualPaymentProof(supabase, 'booking', booking.paymentAttemptId);
           await rejectCustomerManualPaymentProof(supabase, 'booking', booking.paymentAttemptId);
         } else {
           await reviewCustomerBookingRequest(supabase, booking.paymentAttemptId, false);
         }
         setBookingRows((await loadAdminBookings(supabase)).filter(isBookingRecord));
-        if (booking.paymentProofRejectedReason) {
-          setBookingDataError('The request was rejected. Because payment proof was previously submitted, verify whether a direct transfer arrived and arrange any refund manually.');
+        if (booking.fullReject || booking.paymentProofRejectedReason) {
+          setBookingDataError('The request was rejected. The customer already paid. Send the refund manually, then use "Upload refund proof" in the booking menu.');
         }
         setRejectBooking(null);
         setMenuOpen(null);
@@ -889,8 +892,9 @@ function BookingRow({ booking, refund, menuOpen, setMenuOpen, onConfirm, onRejec
 
   return <tr>
     <td data-label="Reference"><strong className="reference">{booking.reference}</strong><small>{formatBookingCreatedAt(booking.createdAt)}</small><small>{booking.paymentAttemptId ? `Payment: ${booking.paymentStatus || 'Awaiting approval'}` : `${fee.payer === 'player' ? '+' : 'Venue covers'} ₱${fee.amount} convenience fee${fee.plan === 'per3Hours' ? ` (${fee.blocks} × 3h)` : ''}`}</small>{booking.remarks && <small className="booking-remark">Remark: {booking.remarks}</small>}{booking.conflict === 'reserved' && <small className="booking-conflict">⚠ This time is already reserved. Approving will fail.</small>}
-{booking.conflict === 'earlier' && <small className="booking-conflict">⚠ An earlier request for this time is waiting. Handle that one first.</small>}
-{booking.conflict === 'first' && <small className="booking-conflict">First in line. Later requests exist for this time.</small>}<div className="row-total"><small>TOTAL</small><b>{formatCurrency(total)}</b></div></td>
+    {booking.conflict === 'reserved' && <small className="booking-conflict">⚠ This time is already booked. Verifying will fail. Reject &amp; refund this customer.</small>}
+    {booking.conflict === 'earlier' && <small className="booking-conflict">⚠ Another customer sent payment earlier for this time.</small>}
+    {booking.conflict === 'first' && <small className="booking-conflict">First in line. Other customers also paid for this time.</small>}<div className="row-total"><small>TOTAL</small><b>{formatCurrency(total)}</b></div></td>
     <td data-label="Customer"><div className="customer"><span>{booking.initials}</span><div><strong>{booking.customer}</strong><span className={`customer-type ${booking.customerType.toLowerCase()}`}>{booking.customerType}</span><small>{booking.email}</small>{booking.phone && <small>{booking.phone}</small>}{booking.notes && <small>Note: {booking.notes}</small>}{(booking.proofImage || !booking.paymentAttemptId) && <button className="proof-button" onClick={() => onProof(booking)}><ShieldCheck size={12} /> {booking.proofImage ? 'View payment proof' : 'View payment'}</button>}</div></div></td>
     <td data-label="Court">{booking.court}</td>
     <td data-label="Date"><CalendarDays size={14} /> {booking.date}</td>
@@ -903,7 +907,7 @@ function BookingRow({ booking, refund, menuOpen, setMenuOpen, onConfirm, onRejec
       {refund?.reason && <small>Reason: {refund.reason}</small>}
       {!refund && booking.refundStatus && booking.refundStatus !== 'none' && <small className="refund-state">Refund {booking.refundStatus.replace(/_/g, ' ')}</small>}
     </td>
-    <td className="row-menu">
+        <td className="row-menu">
       <button aria-label={`Actions for booking ${booking.reference}`} onClick={() => setMenuOpen(menuOpen === booking.reference ? null : booking.reference)}><MoreHorizontal size={17} /></button>
       {menuOpen === booking.reference && <div className="context-menu">
         <button onClick={() => runAction(onReceipt)}><WalletCards size={15} /> Show receipt</button>
@@ -913,6 +917,7 @@ function BookingRow({ booking, refund, menuOpen, setMenuOpen, onConfirm, onRejec
         {paymentSubmitted && <button className="confirm" onClick={() => onConfirm(booking)}><Check size={15} /> Verify payment</button>}
         {!booking.paymentAttemptId && booking.status === 'Pending' && <button className="confirm" onClick={() => onConfirm(booking)}><Check size={15} /> Confirm booking</button>}
         {!isClosed && canRejectRequest && <button className="reject" onClick={() => onReject(booking)}><X size={15} /> {paymentSubmitted ? 'Return proof for correction' : booking.paymentAttemptId ? 'Reject request' : 'Reject booking'}</button>}
+        {!isClosed && paymentSubmitted && <button className="reject" onClick={() => onReject({ ...booking, fullReject: true })}><X size={15} /> Reject &amp; refund</button>}
         {isClosed && <button className={refundRequested ? 'confirm' : undefined} onClick={() => runAction(onRefund)}>{refunded ? <><ShieldCheck size={15} /> View refund proof</> : <><Upload size={15} /> {refundRequested ? 'Send refund proof' : 'Upload refund proof'}</>}</button>}
         {isClosed && !refundRequested && <button className="reject" onClick={() => runAction(onDelete)}><Trash2 size={15} /> Delete booking</button>}
       </div>}
@@ -951,8 +956,8 @@ function ConfirmBookingModal({ booking, onKeep, onConfirm }: { booking: Booking;
 
 function RejectBookingModal({ booking, onKeep, onReject }: { booking: Booking; onKeep: () => void; onReject: () => void }) {
   if (booking.paymentAttemptId) {
-    const proofSubmitted = booking.paymentStatus === 'PaymentSubmitted';
-    const previouslyReturned = Boolean(booking.paymentProofRejectedReason);
+    const proofSubmitted = booking.paymentStatus === 'PaymentSubmitted' && !booking.fullReject;
+    const previouslyReturned = Boolean(booking.fullReject || booking.paymentProofRejectedReason);
     return <div className="modal-backdrop confirm-backdrop"><div className="confirm-modal" role="dialog" aria-modal="true"><h2>{proofSubmitted ? 'Return this proof for correction?' : 'Reject this request?'}</h2><p>{proofSubmitted
       ? 'This returns the request to the customer for corrected proof; it does not verify or refund any transfer. Check the venue account before taking action on funds.'
       : previouslyReturned
@@ -2399,7 +2404,7 @@ function SettingsView() {
         </section>}
 
         {tab === 'Payments' && <section className="settings-card payment-card">
-          <SettingsCardTitle icon={WalletCards} title="Payment methods" description="After approval, customers pay directly using these details and upload proof. Verify that funds arrived in your account before confirming payment." />
+          <SettingsCardTitle icon={WalletCards} title="Payment methods" description="Customers pay at checkout using these details and upload proof." />
           {paymentMethods.map((method) => <div className="payment-method" key={method.id}>
             <div className="qr-placeholder"><span>{method.label}</span>{method.qrImage ? <img className="settings-payment-qr" src={method.qrImage} alt={`${method.label} payment QR`} /> : <div>QR CODE</div>}<label className="qr-replace-button"><Plus size={13} /> {method.qrImage ? 'Replace QR' : 'Add QR'}<input type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => updatePaymentQr(method.id, event.target.files?.[0])} /></label></div>
             <div className="payment-fields">

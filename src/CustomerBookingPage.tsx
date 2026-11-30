@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import BookingCheckout, {
   CustomerBookingHold,
+  type CustomerPaymentMethod,
 } from './BookingCheckout';
 import {
   findActiveCustomerLoyaltyMember,
@@ -41,8 +42,10 @@ import {
   createCustomerBookingHold,
   loadBookingAvailability,
   loadCustomerBookingData,
+  loadPublicPaymentMethods,
   releaseCustomerBookingHold,
   startCustomerBookingCheckout,
+  submitCustomerPaymentProof,
 } from './supabaseData';
 import './CustomerBookingPage.css';
 
@@ -154,6 +157,7 @@ function CustomerBookingPage({ user }: { user: User }) {
   const [bookingHolds, setBookingHolds] = useState<CustomerBookingHold[]>([]);
   const [specialDateOverrides, setSpecialDateOverrides] = useState<SpecialDateOverride[]>([]);
   const [loyaltyMembers, setLoyaltyMembers] = useState<CustomerLoyaltyMember[]>([]);
+    const [paymentMethods, setPaymentMethods] = useState<CustomerPaymentMethod[]>([]);
   const [today] = useState(() => {
     const date = new Date();
     date.setHours(0, 0, 0, 0);
@@ -253,6 +257,9 @@ function CustomerBookingPage({ user }: { user: User }) {
           ? current
           : visibleCourts[0]?.name || 'Court');
         applyAvailability(data.availability);
+        const methods = await loadPublicPaymentMethods(client);
+        if (!active) return;
+        setPaymentMethods(methods);
         setBookingError(visibleCourts.length ? '' : 'The venue has not published any courts yet.');
       } catch (loadError) {
         console.error('Unable to load shared customer booking data.', loadError);
@@ -641,10 +648,13 @@ function CustomerBookingPage({ user }: { user: User }) {
             setSelectedHours([]);
           }}
           onCreateCheckout={handleCreateCheckout}
+          paymentMethods={paymentMethods}
+          onSubmitPaymentProof={handleSubmitPaymentProof}
         />
       )}
     </div>
   );
+  
 }
 
 export default CustomerBookingPage;

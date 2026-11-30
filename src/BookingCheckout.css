@@ -37,3 +37,8 @@
   .checkout-field input, .checkout-field textarea { min-height:44px; font-size:16px; }
   .checkout-primary { min-height:44px; }
 }
+
+.checkout-methods { display: grid; gap: 8px; margin: 12px 0; }
+.checkout-method-option { display: flex; gap: 10px; align-items: flex-start; padding: 10px; border: 1px solid #ddd; border-radius: 8px; cursor: pointer; }
+.checkout-method-option span { display: grid; gap: 2px; }
+.checkout-qr { display: block; max-width: 220px; margin: 8px auto 12px; border-radius: 8px; }

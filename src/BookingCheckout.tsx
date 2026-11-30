@@ -46,8 +46,15 @@ type BookingCheckoutProps = {
   holdId: string;
   onHoldChange: (hold: CustomerBookingHold | null) => boolean | Promise<boolean>;
   onClose: () => void;
+    paymentMethods: CustomerPaymentMethod[];
   onCreateCheckout: (customer: BookingCustomerDetails & { expectedAmountCents: number }) =>
-    Promise<{ requestReference: string; expectedAmountCents: number }>;
+    Promise<{ attemptId: string; requestReference: string; expectedAmountCents: number }>;
+  onSubmitPaymentProof: (
+    attemptId: string,
+    paymentMethod: string,
+    paymentReference: string,
+    proof: File,
+  ) => Promise<void>;
 };
 
 const formatCurrency = (amount: number) =>
@@ -69,6 +76,8 @@ function BookingCheckout({
   onHoldChange,
   onClose,
   onCreateCheckout,
+  paymentMethods,
+  onSubmitPaymentProof,
 }: BookingCheckoutProps) {
   const [step, setStep] = useState<CheckoutStep>('details');
   const [name, setName] = useState(initialCustomer.name);
@@ -81,6 +90,11 @@ function BookingCheckout({
   const [requestReference, setRequestReference] = useState('');
   const [remainingSeconds, setRemainingSeconds] = useState(Math.max(1, holdMinutes) * 60);
   const [holdExpiresAt, setHoldExpiresAt] = useState<number | null>(null);
+  const [attemptId, setAttemptId] = useState('');
+  const [selectedMethodId, setSelectedMethodId] = useState<number | null>(null);
+  const [paymentReference, setPaymentReference] = useState('');
+  const [proofFile, setProofFile] = useState<File | null>(null);
+  const selectedMethod = paymentMethods.find((method) => method.id === selectedMethodId) || null;
   const isMember = Boolean(findActiveCustomerLoyaltyMember(
     initialCustomer.userId,
     initialCustomer.phone,
@@ -128,32 +142,47 @@ function BookingCheckout({
     await beginPayment();
   };
 
-  const handlePaymentSubmit = async () => {
+    const handlePaymentSubmit = async () => {
     setError('');
-    if (remainingSeconds <= 0) {
-      setError('Your slot hold expired. Close this checkout and select the time again.');
+    if (!selectedMethod) {
+      setError('Choose the payment method you used.');
+      return;
+    }
+    if (!proofFile) {
+      setError('Upload a screenshot of your payment.');
+      return;
+    }
+    if (!attemptId && remainingSeconds <= 0) {
+      setError('Your checkout time expired. Close this checkout and select the time again.');
       return;
     }
 
     setCreatingCheckout(true);
     try {
-      const { requestReference: reference, expectedAmountCents } = await onCreateCheckout({
-        name: name.trim(),
-        email: email.trim(),
-        phone: phone.trim(),
-        notes: notes.trim(),
-        expectedAmountCents: Math.round(playerTotal * 100),
-      });
-      if (expectedAmountCents !== Math.round(playerTotal * 100)) {
-        throw new Error('The booking price changed. Close checkout and review the updated price.');
+      let currentAttemptId = attemptId;
+      if (!currentAttemptId) {
+        const created = await onCreateCheckout({
+          name: name.trim(),
+          email: email.trim(),
+          phone: phone.trim(),
+          notes: notes.trim(),
+          expectedAmountCents: Math.round(playerTotal * 100),
+        });
+        if (created.expectedAmountCents !== Math.round(playerTotal * 100)) {
+          throw new Error('The booking price changed. Close checkout and review the updated price.');
+        }
+        currentAttemptId = created.attemptId;
+        setAttemptId(created.attemptId);
+        setRequestReference(created.requestReference);
       }
-      setRequestReference(reference);
+      // Uploads the screenshot and releases the slot hold (see Step 1).
+      await onSubmitPaymentProof(currentAttemptId, selectedMethod.label, paymentReference.trim(), proofFile);
       setStep('submitted');
     } catch (checkoutError) {
-      console.error('Unable to submit the booking request.', checkoutError);
+      console.error('Unable to submit the booking payment.', checkoutError);
       setError(checkoutError instanceof Error
         ? checkoutError.message
-        : 'Your booking request could not be submitted. Please try again.');
+        : 'Your payment could not be submitted. Please try again.');
     } finally {
       setCreatingCheckout(false);
     }
@@ -179,7 +208,7 @@ function BookingCheckout({
           <form onSubmit={(event) => { void handleDetailsSubmit(event); }}>
             <h2 id="checkout-title">Complete Your Booking</h2>
             <p className="checkout-subtitle">
-              Review your selection and send a booking request to the venue. You will only pay if the venue approves it. Active loyalty members automatically receive up to ₱50 off per booked hour.
+              Review your selection, then pay the venue and upload your proof. Active loyalty members automatically receive up to ₱50 off per booked hour.
             </p>
             <div className="checkout-summary">
               <strong className="checkout-date"><CalendarDays size={14} /> {date}</strong>
@@ -216,16 +245,16 @@ function BookingCheckout({
             <button type="submit" className="checkout-primary">Continue <ChevronRight size={16} /></button>
             <small className="checkout-hold-note">
               {isMember ? 'Active loyalty discount applied. ' : ''}
-              No payment is taken until the venue approves your request.
+                Your time is booked once the venue verifies your payment.
             </small>
           </form>
         )}
 
         {step === 'payment' && (
           <div>
-            <h2 id="checkout-title">Submit booking request</h2>
+            <h2 id="checkout-title">Pay and upload proof</h2>
             <div className={`checkout-countdown${remainingSeconds < 60 ? ' urgent' : ''}`}>
-              <Clock3 size={15} /> Request form expires in: <strong>{timerLabel}</strong>
+              <Clock3 size={15} /> Finish within: <strong>{timerLabel}</strong>
             </div>
             <div className="checkout-summary">
               <strong className="checkout-date"><CalendarDays size={14} /> {date}</strong>
@@ -236,16 +265,57 @@ function BookingCheckout({
                 <span>{feeLabel}{feePayer === 'venue' ? ' · covered by venue' : ''}</span>
                 <b>{feePayer === 'venue' ? '₱0.00' : formatCurrency(feeAmount)}</b>
               </div>
-              <div className="checkout-total"><span>Amount due if approved</span><b>{formatCurrency(playerTotal)}</b></div>
+              <div className="checkout-total"><span>Amount to pay</span><b>{formatCurrency(playerTotal)}</b></div>
             </div>
-            <div className="checkout-payment-method">
-              <strong>Manual payment happens after approval</strong>
-              <span>The venue reviews your request first. If approved, its payment instructions will appear in My Bookings.</span>
+                        <div className="checkout-payment-method">
+              <strong>Pay the venue now, then upload your proof</strong>
+              <span>Your time is not reserved while the venue checks your payment. It is booked once the venue verifies it.</span>
             </div>
+            {paymentMethods.length === 0 ? (
+              <p className="checkout-error">The venue has not added payment details yet. Please contact the venue.</p>
+            ) : (
+              <div className="checkout-methods">
+                {paymentMethods.map((method) => (
+                  <label key={method.id} className="checkout-method-option">
+                    <input
+                      type="radio"
+                      name="payment-method"
+                      checked={selectedMethodId === method.id}
+                      onChange={() => setSelectedMethodId(method.id)}
+                    />
+                    <span>
+                      <strong>{method.label}</strong>
+                      <small>{method.accountName} · {method.accountNumber}</small>
+                      {method.note && <small>{method.note}</small>}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            )}
+            {selectedMethod?.qrImage && (
+              <img className="checkout-qr" src={selectedMethod.qrImage} alt={`${selectedMethod.label} QR code`} />
+            )}
+            <label className="checkout-field">
+              Payment reference number (optional)
+              <input
+                maxLength={160}
+                value={paymentReference}
+                onChange={(event) => setPaymentReference(event.target.value)}
+                placeholder="e.g. GCash reference no."
+              />
+            </label>
+            <label className="checkout-field">
+              Payment screenshot (JPG, PNG or WebP, max 2 MB)
+              <input
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                onChange={(event) => setProofFile(event.target.files?.[0] || null)}
+              />
+            </label>
             <ol className="checkout-steps">
-              <li>Your booking request is sent to the venue without payment.</li>
-              <li>If approved, the slot is held for 24 hours while you pay directly and upload proof.</li>
-              <li>The booking is confirmed after the venue verifies the transfer in its account.</li>
+              <li>Send exactly {formatCurrency(playerTotal)} using one of the methods above.</li>
+              <li>Upload your screenshot and submit. The venue then verifies your payment.</li>
+              <li>Your time is booked only after verification. If another customer is confirmed first, the venue refunds you.</li>
             </ol>
             {error && <p className="checkout-error">{error}</p>}
             {remainingSeconds <= 0 ? (
@@ -267,9 +337,9 @@ function BookingCheckout({
         {step === 'submitted' && (
           <div className="checkout-submitted" role="status">
             <h2 id="checkout-title">Request submitted</h2>
-            <p>Your booking request is awaiting venue approval. Your time is held for up to 24 hours. No payment has been taken.</p>
+            <p>Your payment was sent to the venue for verification. Your time is not reserved yet.</p>
             <strong>Reference: {requestReference}</strong>
-            <p>If approved, open My Bookings to view the venue payment details and upload proof within 24 hours.</p>
+            <p>Your booking is confirmed once the venue verifies your payment. Check My Bookings for updates.</p>
             <button type="button" className="checkout-primary" onClick={onClose}>Done</button>
           </div>
         )}
