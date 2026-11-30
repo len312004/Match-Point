@@ -596,7 +596,7 @@ function CustomerMyBookingsPage({ user }: { user: User }) {
         <div className="customer-account-heading">
           <span><CalendarDays size={17} /> MY BOOKINGS</span>
           <h1>My bookings</h1>
-          <p>View your requests and court schedules. You only pay after the venue approves a request.</p>
+          <p>View your bookings. After you pay and upload proof, the venue verifies your payment and confirms your booking.</p>
         </div>
         <section className="customer-account-bookings">
           <div className="customer-account-bookings-heading">
@@ -625,7 +625,13 @@ function CustomerMyBookingsPage({ user }: { user: User }) {
                 : statusForBooking(booking)}
                 refund={refund}
                 canRequestRefund={closed && booking.refundStatus === 'manual_required' && !refund}
-                canDelete={completed || refund?.status === 'refunded'}
+                canDelete={
+                  completed
+                  || refund?.status === 'refunded'
+                  || ((closed || booking.paymentRequestStatus === 'expired')
+                    && booking.refundStatus !== 'manual_required'
+                    && !refund)
+                }
                 onPay={booking.paymentRequestStatus === 'approved_to_pay'
                   ? () => { void payForRequest(booking); }
                   : undefined}
