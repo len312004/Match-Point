@@ -157,7 +157,7 @@ function CustomerBookingPage({ user }: { user: User }) {
   const [bookingHolds, setBookingHolds] = useState<CustomerBookingHold[]>([]);
   const [specialDateOverrides, setSpecialDateOverrides] = useState<SpecialDateOverride[]>([]);
   const [loyaltyMembers, setLoyaltyMembers] = useState<CustomerLoyaltyMember[]>([]);
-    const [paymentMethods, setPaymentMethods] = useState<CustomerPaymentMethod[]>([]);
+  const [paymentMethods, setPaymentMethods] = useState<CustomerPaymentMethod[]>([]);
   const [today] = useState(() => {
     const date = new Date();
     date.setHours(0, 0, 0, 0);
@@ -452,6 +452,16 @@ function CustomerBookingPage({ user }: { user: User }) {
       console.error('Unable to start customer booking checkout.', error);
       throw error;
     }
+  };
+
+    const handleSubmitPaymentProof = async (
+    attemptId: string,
+    paymentMethod: string,
+    paymentReference: string,
+    proof: File,
+  ) => {
+    if (!supabaseCustomer) throw new Error('Customer booking is not configured. Please contact the venue.');
+    await submitCustomerPaymentProof(supabaseCustomer, 'booking', attemptId, paymentMethod, paymentReference, proof);
   };
 
   return (
